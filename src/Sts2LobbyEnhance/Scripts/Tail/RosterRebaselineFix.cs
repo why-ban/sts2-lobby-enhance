@@ -51,6 +51,13 @@ namespace Sts2LobbyEnhance;
 /// hold changes nothing — so it is accepted too, but only while the members (ids and real slots) are exactly the
 /// same and the use is <c>MembershipMutation</c>; anything else keeps upstream's verdict.
 ///
+/// 0.6.5 adds a verified-departure gate of its own: LanConnectRosterAuthorityState keeps _pendingDepartures,
+/// RecordLobbyDeparture/RecordHostLobbyDeparture fill it from the host's PlayerLeft message, and
+/// ValidateObservedMembershipChange rejects a removal it did not authorise. A host that exposes that gate is
+/// authoritative about removals itself, so the first trigger (someoneGone) is left to upstream there. The
+/// revision-gap and repeated-mutation triggers stay, because 0.6.5 still rejects both with the same "increase by
+/// exactly one" checks. The capability is probed from the host's members; no version number is consulted.
+///
 /// The trap, and the one thing this repair must not get wrong: <c>Reset()</c> alone does not fix anything.
 /// It drops <c>_current</c>, and upstream then refuses the very snapshot we are holding, because with no
 /// accepted state a <c>StateTransition</c>/<c>MembershipMutation</c> snapshot may not initialize the state
@@ -232,6 +239,13 @@ internal sealed class RosterRebaselineFix : ICompatFix
                                 IsRepeatedMutation(shape, use, currentRevision, candidateRevision, current, snapshot);
 
         if (!someoneGone && !revisionGap && !repeatedMutation)
+        {
+            return false;
+        }
+
+        // 0.6.5+: the host verifies lobby departures itself and accepts a reduced roster through its own gate.
+        // Step aside for that trigger only; the two revision triggers above are untouched and still re-baseline.
+        if (someoneGone && shape.HostValidatesDepartures)
         {
             return false;
         }
@@ -467,9 +481,45 @@ internal sealed class RosterRebaselineFix : ICompatFix
 
         CaptureRevision(snapshotType, shape);
         CaptureBindings(host, shape);
+        CaptureHostDepartureGate(authority, shape);
 
         reason = string.Join(", ", missing);
         return missing.Count == 0;
+    }
+
+    /// <summary>
+    /// Whether this host has 0.6.5's verified-departure gate: the authority records a departure (two host-side
+    /// entry points and the clear used when the start lobby ends) and keeps the pending set the Accept-time check
+    /// reads. Every member is matched by name, shape and instance/static kind, so a look-alike cannot flip the
+    /// trigger off. A build without them keeps the old someoneGone re-baseline.
+    /// </summary>
+    private static void CaptureHostDepartureGate(Type authority, Shape shape)
+    {
+        const BindingFlags Any = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+
+        MethodInfo? record = authority.GetMethods(Any).FirstOrDefault(method =>
+            string.Equals(method.Name, "RecordLobbyDeparture", StringComparison.Ordinal)
+            && !method.IsStatic
+            && method.ReturnType == typeof(bool)
+            && method.GetParameters().Length == 2
+            && method.GetParameters()[0].ParameterType == typeof(ulong)
+            && method.GetParameters()[1].ParameterType == typeof(ulong));
+
+        MethodInfo? recordHost = authority.GetMethods(Any).FirstOrDefault(method =>
+            string.Equals(method.Name, "RecordHostLobbyDeparture", StringComparison.Ordinal)
+            && !method.IsStatic
+            && method.ReturnType == typeof(bool)
+            && method.GetParameters().Length == 1
+            && method.GetParameters()[0].ParameterType == typeof(ulong));
+
+        MethodInfo? clear = authority.GetMethods(Any).FirstOrDefault(method =>
+            string.Equals(method.Name, "ClearLobbyDepartureEvidence", StringComparison.Ordinal)
+            && !method.IsStatic
+            && method.ReturnType == typeof(void)
+            && method.GetParameters().Length == 0);
+
+        FieldInfo? pending = authority.GetField("_pendingDepartures", Any);
+        shape.HostValidatesDepartures = record != null && recordHost != null && clear != null && pending != null;
     }
 
     private static MethodInfo? RequireAccept(Type authority, Type snapshotType, Type useType, List<string> missing)
@@ -780,6 +830,13 @@ internal sealed class RosterRebaselineFix : ICompatFix
 
         /// <summary>Optional: present when the tail runtime's live bindings could be resolved.</summary>
         internal BindingLookup? Bindings;
+
+        /// <summary>
+        /// 0.6.5+: the host records verified lobby departures itself (RecordLobbyDeparture / _pendingDepartures) and
+        /// accepts a reduced roster through Accept. When present, someoneGone is upstream's to handle; the gap and
+        /// repeated-mutation triggers still belong to this repair because the host has no re-baseline for them.
+        /// </summary>
+        internal bool HostValidatesDepartures;
 
         /// <summary>One or more degraded-anchor notes, joined by "; "; printed once by <see cref="Apply"/>.</summary>
         internal string? OptionalNote;

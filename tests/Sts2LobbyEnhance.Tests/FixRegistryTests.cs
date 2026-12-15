@@ -48,7 +48,9 @@ public sealed class FixRegistryTests
         "server-pool-create-picker",
         "lobby-entry-direct",
         "room-chat-hint-passthrough",
-        "chat-invite-card"
+        "chat-invite-card",
+        "game-0115-card-preview",
+        "game-0115-safe-abandon"
     ];
 
     private static string ScriptsDirectory =>

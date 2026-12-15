@@ -100,6 +100,30 @@ internal static class ChatInviteJoin
                                       && method.GetParameters().Length == 2
                                       && method.ReturnType == typeof(string));
 
+        // The same guards upstream's invite coordinator uses: a lobby-server switch in progress invalidates the
+        // context this join is reading rooms in, and the lease token is the one that turns on a switch that lands
+        // mid-join. Without them a switch during GetRooms/BeginJoin left the old join running.
+        PropertyInfo? switchInProgress = runtime?.GetProperty("IsLobbyServerSwitchInProgress", InstanceAny);
+        PropertyInfo? leaseToken = acquire?.ReturnType.GetProperty("Token", AnyMember);
+
+        // Upstream's InviteServerJoinPorts refreshes these right after the switch. We do the same with the overlay
+        // we already hold, so the server field and the action buttons do not keep describing the server we left.
+        MethodInfo? updateNetworkSummary = overlay?.GetMethods(AnyMember)
+            .FirstOrDefault(method => method.Name == "UpdateNetworkSummary" && method.GetParameters().Length == 0);
+        MethodInfo? updateActionButtons = overlay?.GetMethods(AnyMember)
+            .FirstOrDefault(method => method.Name == "UpdateActionButtons" && method.GetParameters().Length == 0);
+        MethodInfo? setStatus = overlay?.GetMethods(AnyMember)
+            .FirstOrDefault(method => method.Name == "SetStatus"
+                                      && method.GetParameters().Length == 1
+                                      && method.GetParameters()[0].ParameterType == typeof(string));
+
+        // Optional tail of the same UI refresh: upstream's InviteServerJoinPorts also puts the config's HTTP override back
+        // into the settings input. Missing either member only skips that one text assignment, it never disables the join.
+        FieldInfo? serverBaseUrlInput = overlay?.GetField(
+            "_serverBaseUrlInput",
+            BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+        PropertyInfo? serverBaseUrlOverride = config?.GetProperty("LobbyServerBaseUrlOverride", StaticAny);
+
         if (beginJoin == null)
         {
             problems.Add(PoolAnchors.OverlayTypeName + "." + BeginJoinMethodName + "/5");
@@ -150,6 +174,31 @@ internal static class ChatInviteJoin
             problems.Add(AddressSimpleName + ".NormalizeAuthority/2");
         }
 
+        if (switchInProgress == null || switchInProgress.PropertyType != typeof(bool))
+        {
+            problems.Add(RuntimeTypeName + ".IsLobbyServerSwitchInProgress (bool property)");
+        }
+
+        if (leaseToken == null || leaseToken.PropertyType != typeof(CancellationToken))
+        {
+            problems.Add("LanConnectServerContextLease.Token (CancellationToken property)");
+        }
+
+        if (updateNetworkSummary == null)
+        {
+            problems.Add(PoolAnchors.OverlayTypeName + ".UpdateNetworkSummary/0");
+        }
+
+        if (updateActionButtons == null)
+        {
+            problems.Add(PoolAnchors.OverlayTypeName + ".UpdateActionButtons/0");
+        }
+
+        if (setStatus == null)
+        {
+            problems.Add(PoolAnchors.OverlayTypeName + ".SetStatus(string)");
+        }
+
         if (problems.Count > 0)
         {
             return false;
@@ -165,7 +214,14 @@ internal static class ChatInviteJoin
             getRooms!,
             showInfo!,
             normalize!,
-            activeRoomId!);
+            activeRoomId!,
+            switchInProgress!,
+            leaseToken!,
+            updateNetworkSummary!,
+            updateActionButtons!,
+            setStatus!,
+            serverBaseUrlInput,
+            serverBaseUrlOverride);
         return true;
     }
 
@@ -178,12 +234,19 @@ internal static class ChatInviteJoin
         ConfirmationDialog? opened = null;
         try
         {
-            if (_shape == null || view is not Node node || !GodotObject.IsInstanceValid(node) || _busy)
+            if (_shape == null || view is not Node node || !GodotObject.IsInstanceValid(node))
             {
                 return false;
             }
 
             Shape shape = _shape;
+            if (_busy)
+            {
+                // A second capsule / a double click while a join is already running: tell the player instead of
+                // swallowing the click. Returning true means "handled" (the meta prefix then consumes the click).
+                shape.ShowInfo.Invoke(null, new object?[] { "正在处理上一次邀请加入，请稍候。" });
+                return true;
+            }
 
             // Upstream's own gate before its confirm dialog (LanConnectLobbyOverlay.AcceptInviteAsync ->
             // LanConnectInviteServerJoinCoordinator.TargetsActiveRoom): an invite that names the room this client already
@@ -267,12 +330,28 @@ internal static class ChatInviteJoin
     {
         if (_busy)
         {
+            // Two confirmation dialogs can be open at once; confirming the second one arrives here while the first is
+            // still running. Say so instead of returning silently.
+            try
+            {
+                _shape?.ShowInfo.Invoke(null, new object?[] { "正在处理上一次邀请加入，请稍候。" });
+            }
+            catch (Exception)
+            {
+                // the popup is a courtesy only
+            }
+
             return;
         }
 
         Shape shape = _shape!;
         object? lease = null;
         object? client = null;
+        // Kept outside the try so the catch filter can tell a server-switch cancellation from any other cancellation.
+        // Only the lease's linked token (or the lease token itself) turns these true; HttpClient's own 10 s timeout
+        // cancels its internal token, not this one.
+        CancellationToken leaseToken = CancellationToken.None;
+        CancellationToken operationToken = CancellationToken.None;
         _busy = true;
         try
         {
@@ -283,9 +362,16 @@ internal static class ChatInviteJoin
                 return;
             }
 
+            if (SwitchInProgress(shape, runtime))
+            {
+                shape.ShowInfo.Invoke(null, new object?[] { "大厅服务器正在切换，请稍候再点一次邀请。" });
+                return;
+            }
+
             string current = shape.BaseUrl.GetValue(null) as string ?? string.Empty;
             string invited = Normalize(shape, server);
             string here = Normalize(shape, current);
+            bool switchedServer = false;
 
             if (string.Equals(invited, here, StringComparison.OrdinalIgnoreCase))
             {
@@ -295,11 +381,25 @@ internal static class ChatInviteJoin
             {
                 object? switched = shape.Switch.Invoke(runtime, new object?[] { server, CancellationToken.None });
                 lease = switched is Task task ? await AwaitObject(task).ConfigureAwait(true) : switched;
+                switchedServer = true;
             }
 
             if (lease == null)
             {
                 shape.ShowInfo.Invoke(null, new object?[] { "加入失败：切换到该服务器时没有得到会话。" });
+                return;
+            }
+
+            if (SwitchInProgress(shape, runtime))
+            {
+                shape.ShowInfo.Invoke(null, new object?[] { "加入已取消：大厅服务器正在切换。" });
+                return;
+            }
+
+            leaseToken = LeaseToken(shape, lease);
+            if (leaseToken.IsCancellationRequested)
+            {
+                shape.ShowInfo.Invoke(null, new object?[] { "加入已取消：大厅服务器上下文已切换，请再点一次邀请。" });
                 return;
             }
 
@@ -313,6 +413,17 @@ internal static class ChatInviteJoin
                 return;
             }
 
+            if (switchedServer)
+            {
+                RefreshOverlayAfterSwitch(shape, overlay);
+            }
+
+            // Link the rest of the join to the server context lease, exactly like upstream's invite coordinator: a
+            // lobby-server switch cancels the lease's token and must abort a rooms read or a join that is still in
+            // flight, instead of reading the new server's rooms against the old context.
+            using CancellationTokenSource operation = CancellationTokenSource.CreateLinkedTokenSource(leaseToken);
+            operationToken = operation.Token;
+
             client = shape.CreateClient.Invoke(null, null);
             if (client == null)
             {
@@ -320,14 +431,18 @@ internal static class ChatInviteJoin
                 return;
             }
 
-            object? roomsCall = shape.GetRooms.Invoke(client, new object?[] { CancellationToken.None });
+            object? roomsCall = shape.GetRooms.Invoke(client, new object?[] { operationToken });
             if (roomsCall is not Task roomsTask)
             {
                 shape.ShowInfo.Invoke(null, new object?[] { "加入失败：读取房间列表没有返回结果。" });
                 return;
             }
 
-            if (await AwaitObject(roomsTask).ConfigureAwait(true) is not System.Collections.IEnumerable rooms)
+            object? roomsResult = await AwaitObject(roomsTask).ConfigureAwait(true);
+            // Same check as upstream's invite coordinator right after GetRoomsAsync: if the server context was switched
+            // while the read completed, abort here instead of reporting the room as missing.
+            operationToken.ThrowIfCancellationRequested();
+            if (roomsResult is not System.Collections.IEnumerable rooms)
             {
                 shape.ShowInfo.Invoke(null, new object?[] { "加入失败：读取房间列表失败。" });
                 return;
@@ -345,16 +460,33 @@ internal static class ChatInviteJoin
 
             if (target == null)
             {
+                operationToken.ThrowIfCancellationRequested();
                 shape.ShowInfo.Invoke(null, new object?[] { "邀请码对应的房间不存在或已关闭，可能房主已经关掉了它。" });
                 return;
             }
 
             string expected = Normalize(shape, shape.BaseUrl.GetValue(null) as string ?? string.Empty);
-            object? joinCall = shape.BeginJoin.Invoke(overlay, new object?[] { target, password, CancellationToken.None, lease, expected });
+            operationToken.ThrowIfCancellationRequested();
+            object? joinCall = shape.BeginJoin.Invoke(overlay, new object?[] { target, password, operationToken, lease, expected });
             lease = null;
             if (joinCall is Task joinTask)
             {
                 await joinTask.ConfigureAwait(true);
+                operationToken.ThrowIfCancellationRequested();
+            }
+        }
+        catch (OperationCanceledException) when (operationToken.IsCancellationRequested || leaseToken.IsCancellationRequested)
+        {
+            // Only a cancellation of the lease's token is the server-switch case. Any other OCE (for example the HTTP
+            // client's own 10 s timeout, which does not cancel our token) falls into the generic catch below and keeps
+            // its WarnOnce and 通过邀请码加入失败 message.
+            try
+            {
+                _shape?.ShowInfo.Invoke(null, new object?[] { "大厅服务器已切换，已取消这次邀请加入。" });
+            }
+            catch (Exception)
+            {
+                // the popup is a courtesy; the cancellation itself is the expected outcome
             }
         }
         catch (Exception exception)
@@ -374,6 +506,61 @@ internal static class ChatInviteJoin
             (lease as IDisposable)?.Dispose();
             (client as IDisposable)?.Dispose();
             _busy = false;
+        }
+    }
+
+    private static bool SwitchInProgress(Shape shape, object runtime)
+    {
+        try
+        {
+            return shape.SwitchInProgress.GetValue(runtime) is true;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    private static CancellationToken LeaseToken(Shape shape, object lease)
+    {
+        try
+        {
+            return shape.LeaseToken.GetValue(lease) is CancellationToken token ? token : CancellationToken.None;
+        }
+        catch (Exception)
+        {
+            return CancellationToken.None;
+        }
+    }
+
+    /// <summary>
+    /// Mirrors the tail of upstream's InviteServerJoinPorts.SwitchServerAsync: after a switch the overlay's network
+    /// summary and action buttons are refreshed and the status line names the new server. Everything is best-effort:
+    /// a UI refresh that throws must not turn a successful switch into a failed join.
+    /// </summary>
+    private static void RefreshOverlayAfterSwitch(Shape shape, Node overlay)
+    {
+        try
+        {
+            if (!GodotObject.IsInstanceValid(overlay))
+            {
+                return;
+            }
+
+            if (shape.ServerBaseUrlInput is not null && shape.ServerBaseUrlOverride is not null
+                && shape.ServerBaseUrlInput.GetValue(overlay) is LineEdit input && GodotObject.IsInstanceValid(input))
+            {
+                input.Text = shape.ServerBaseUrlOverride.GetValue(null) as string ?? string.Empty;
+            }
+
+            shape.UpdateNetworkSummary.Invoke(overlay, null);
+            shape.UpdateActionButtons.Invoke(overlay, null);
+            string current = shape.BaseUrl.GetValue(null) as string ?? string.Empty;
+            shape.SetStatus.Invoke(overlay, new object?[] { "已切换到大厅服务：" + current });
+        }
+        catch (Exception)
+        {
+            // keeping the join going matters more than the summary line
         }
     }
 
@@ -457,7 +644,14 @@ internal static class ChatInviteJoin
             MethodInfo getRooms,
             MethodInfo showInfo,
             MethodInfo normalize,
-            PropertyInfo activeRoomId)
+            PropertyInfo activeRoomId,
+            PropertyInfo switchInProgress,
+            PropertyInfo leaseToken,
+            MethodInfo updateNetworkSummary,
+            MethodInfo updateActionButtons,
+            MethodInfo setStatus,
+            FieldInfo? serverBaseUrlInput,
+            PropertyInfo? serverBaseUrlOverride)
         {
             BeginJoin = beginJoin;
             BaseUrl = baseUrl;
@@ -469,6 +663,13 @@ internal static class ChatInviteJoin
             ShowInfo = showInfo;
             Normalize = normalize;
             ActiveRoomId = activeRoomId;
+            SwitchInProgress = switchInProgress;
+            LeaseToken = leaseToken;
+            UpdateNetworkSummary = updateNetworkSummary;
+            UpdateActionButtons = updateActionButtons;
+            SetStatus = setStatus;
+            ServerBaseUrlInput = serverBaseUrlInput;
+            ServerBaseUrlOverride = serverBaseUrlOverride;
         }
 
         internal MethodInfo BeginJoin { get; }
@@ -491,5 +692,19 @@ internal static class ChatInviteJoin
 
         /// <summary><c>LanConnectLobbyRuntime.ActiveRoomId</c>: the room this client already holds, or null.</summary>
         internal PropertyInfo ActiveRoomId { get; }
+
+        internal PropertyInfo SwitchInProgress { get; }
+
+        internal PropertyInfo LeaseToken { get; }
+
+        internal MethodInfo UpdateNetworkSummary { get; }
+
+        internal MethodInfo UpdateActionButtons { get; }
+
+        internal MethodInfo SetStatus { get; }
+
+        internal FieldInfo? ServerBaseUrlInput { get; }
+
+        internal PropertyInfo? ServerBaseUrlOverride { get; }
     }
 }

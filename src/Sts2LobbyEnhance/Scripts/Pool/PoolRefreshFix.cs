@@ -19,6 +19,17 @@ namespace Sts2LobbyEnhance;
 /// Nothing in Applies or Apply touches Godot, the config, the network or the engine: this repair is installed from a
 /// headless harness that only knows reflection.
 /// </summary>
+internal enum PoolRoundOutcome
+{
+    Success,
+
+    AllSilent,
+
+    AllCooling,
+
+    NoServersKnown,
+}
+
 internal sealed class PoolRefreshFix : ICompatFix
 {
     internal const string FixId = "server-pool-refresh";
@@ -56,6 +67,34 @@ internal sealed class PoolRefreshFix : ICompatFix
 
     /// <summary>The round in flight. Read by the _Process postfix, set and cleared on the main thread.</summary>
     internal static PoolRefreshSession? ActiveSession;
+
+    /// <summary>One verdict from the counts read once after the round is sealed, so every branch reads the same snapshot.</summary>
+    internal static PoolRoundOutcome ClassifyRound(int succeeded, int attempted, int skippedCooling, bool noServersKnown)
+    {
+        if (noServersKnown)
+        {
+            return PoolRoundOutcome.NoServersKnown;
+        }
+
+        if (attempted == 0)
+        {
+            return skippedCooling > 0 ? PoolRoundOutcome.AllCooling : PoolRoundOutcome.AllSilent;
+        }
+
+        return succeeded > 0 ? PoolRoundOutcome.Success : PoolRoundOutcome.AllSilent;
+    }
+
+    /// <summary>A manual refresh is the player asking again now, so it looks at a server the cooldown would skip.</summary>
+    internal static bool FetchesInRound(bool userInitiated, bool coolingDown) => userInitiated || !coolingDown;
+
+    /// <summary>The failure streak resets only when the round actually got an answer.</summary>
+    internal static bool ResetsFailureCount(PoolRoundOutcome outcome) => outcome == PoolRoundOutcome.Success;
+
+    /// <summary>The receipt a manual refresh leaves on the status bar until the next round clears it.</summary>
+    internal static string ManualRefreshDoneText(int succeeded, int failed, int rooms) =>
+        failed > 0
+            ? "刷新完成：" + succeeded + " 台服务器，" + rooms + " 间房（" + failed + " 台未响应）"
+            : "刷新完成：" + succeeded + " 台服务器，" + rooms + " 间房";
 
     public string Id => FixId;
 
@@ -201,7 +240,7 @@ internal sealed class PoolRefreshFix : ICompatFix
             Task<object?> announcementTask = FetchAnnouncementsAsync(anchors, apiClient, cancellationToken);
 
             // The room source, which is the pool instead of one server's list.
-            session = new PoolRefreshSession(anchors, overlay, cancellationToken);
+            session = new PoolRefreshSession(anchors, overlay, userInitiated, cancellationToken);
             ActiveSession = session;
             session.Start();
 
@@ -218,6 +257,9 @@ internal sealed class PoolRefreshFix : ICompatFix
             Task budget = Task.Delay(RoundBudgetMs);
             if (ReferenceEquals(await Task.WhenAny(round, budget).ConfigureAwait(true), budget))
             {
+                // Freeze first: the fan-out loop may still be resuming its completed fetches, and an accept after the
+                // commit below would be a room the painted list never sees. A sealed round accepts nothing more.
+                session.SealRound();
                 NoteRoundBudgetSpent(session);
             }
 
@@ -229,7 +271,6 @@ internal sealed class PoolRefreshFix : ICompatFix
             object? announcements = announcementTask.IsCompletedSuccessfully ? announcementTask.Result : null;
 
             anchors.LastLobbyRttMs.SetValue(overlay, measuredProbeRtt ?? -1d);
-            anchors.ConsecutiveRefreshFailures.SetValue(overlay, 0);
 
             if (announcements != null)
             {
@@ -249,6 +290,20 @@ internal sealed class PoolRefreshFix : ICompatFix
             // _rooms while servers are still answering would clamp the page against a short list, repaint the stage once
             // per answer and print a room count that is true only for the servers that replied so far.
             IReadOnlyList<object> rooms = session.CommitRound();
+            // The commit seals the round (the ceiling may have sealed it already), so these counts, the commit and
+            // the failure decision below all read the same snapshot.
+            int succeededNow = session.Cycle.Succeeded;
+            int failedNow = session.Cycle.Failed;
+            PoolRoundOutcome outcome = ClassifyRound(
+                succeededNow, session.Attempted, session.SkippedCooling, session.NoServersKnown);
+            // Clear the streak as soon as the verdict is known, before the UI below reads the field: RebuildRoomStage
+            // and UpdateHealthIndicator pick ERROR / RETRY from it, and resetting afterwards left the old label on
+            // screen until the next round (8 s). A failed outcome keeps the streak; MarkRefreshFailed bumps it.
+            if (ResetsFailureCount(outcome))
+            {
+                anchors.ConsecutiveRefreshFailures.SetValue(overlay, 0);
+            }
+
             if (rooms.Count > 0)
             {
                 session.AnnounceFirstRound();
@@ -278,35 +333,49 @@ internal sealed class PoolRefreshFix : ICompatFix
                 anchors.RefreshSelectedRoomDetails.Invoke(overlay, null);
             }
 
-            // The pool's failure mode is per server, so upstream's catch blocks cannot fire for it. "Every server
-            // was silent" is still a failed refresh, and it is reported with upstream's own wording.
-            if (session.Cycle.Succeeded == 0 && session.Cycle.Failed > 0)
+            // The pool's failure mode is per server, so upstream's catch blocks cannot fire for it. The verdict is
+            // taken from the sealed snapshot above, never re-read from a cycle that may still be mutating.
+            switch (outcome)
             {
-                WarnOnce("all-silent", "no lobby server answered: " + session.Cycle.Describe());
-                MarkRefreshFailed(anchors, overlay);
-                if (RoomCount(anchors, overlay) == 0)
-                {
-                    // The loading line is only honest while a round is actually running: put the host mod's own empty
-                    // state back so the stage and the failure status agree.
-                    anchors.RebuildRoomStage.Invoke(overlay, null);
-                }
-                SetStatus(overlay, "大厅刷新失败，已保留上次成功列表：所有大厅服务器均未响应\n" + FailureHint(anchors));
-                return false;
-            }
+                case PoolRoundOutcome.AllSilent:
+                    WarnOnce("all-silent", "no lobby server answered: " + session.Cycle.Describe());
+                    MarkRefreshFailed(anchors, overlay);
+                    if (RoomCount(anchors, overlay) == 0)
+                    {
+                        // The loading line is only honest while a round is actually running: put the host mod's own empty
+                        // state back so the stage and the failure status agree.
+                        anchors.RebuildRoomStage.Invoke(overlay, null);
+                    }
+                    SetStatus(overlay, "大厅刷新失败，已保留上次成功列表：所有大厅服务器均未响应\n" + FailureHint(anchors));
+                    return false;
 
-            if (session.NoServersKnown)
-            {
-                // An empty hall and an empty catalogue look the same on screen but are different failures: with no
-                // server to ask, clearing the status line reports a success nobody performed.
-                WarnOnce("no-servers", "no lobby server is known: neither the built-in list nor discovery produced one");
-                MarkRefreshFailed(anchors, overlay);
-                if (RoomCount(anchors, overlay) == 0)
-                {
-                    anchors.RebuildRoomStage.Invoke(overlay, null);
-                }
+                case PoolRoundOutcome.NoServersKnown:
+                    // An empty hall and an empty catalogue look the same on screen but are different failures: with no
+                    // server to ask, clearing the status line reports a success nobody performed.
+                    WarnOnce("no-servers", "no lobby server is known: neither the built-in list nor discovery produced one");
+                    MarkRefreshFailed(anchors, overlay);
+                    if (RoomCount(anchors, overlay) == 0)
+                    {
+                        anchors.RebuildRoomStage.Invoke(overlay, null);
+                    }
 
-                SetStatus(overlay, "大厅服务不可用：没有可用的内建或发现的大厅服务器");
-                return false;
+                    SetStatus(overlay, "大厅服务不可用：没有可用的内建或发现的大厅服务器");
+                    return false;
+
+                case PoolRoundOutcome.AllCooling:
+                    // A round that skipped every server in its failure cooldown asked nobody: that is not a success,
+                    // and clearing the status line would claim one.
+                    WarnOnce("all-cooling", "every lobby server is in its failure cooldown; this round asked nobody: " +
+                                              session.Cycle.Describe());
+                    MarkRefreshFailed(anchors, overlay);
+                    if (RoomCount(anchors, overlay) == 0)
+                    {
+                        anchors.RebuildRoomStage.Invoke(overlay, null);
+                    }
+
+                    SetStatus(overlay, "大厅刷新失败，已保留上次成功列表：所有大厅服务器都在冷却中，稍后会自动重试\n" +
+                                       FailureHint(anchors));
+                    return false;
             }
 
             if (rooms.Count == 0)
@@ -314,7 +383,9 @@ internal sealed class PoolRefreshFix : ICompatFix
                 ShowEmptyText(anchors, overlay);
             }
 
-            SetStatus(overlay, string.Empty);
+            // A manual refresh leaves a receipt on the status bar: how many servers answered, how many rooms that is,
+            // and how many servers were silent. An automatic round keeps clearing the line like upstream.
+            SetStatus(overlay, userInitiated ? ManualRefreshDoneText(succeededNow, failedNow, rooms.Count) : string.Empty);
             return true;
         }
         catch (OperationCanceledException)
@@ -918,15 +989,27 @@ internal sealed class PoolRefreshSession
 
     private readonly CancellationToken _callerToken;
 
+    private readonly bool _userInitiated;
+
+    /// <summary>Serializes the fan-out's accepts with the commit that seals the round.</summary>
+    private readonly object _acceptGate = new();
+
+    private bool _sealed;
+
+    private int _attempted;
+
+    private int _skippedCooling;
+
     /// <summary>Set once per process, so the first pooled round is logged exactly once.</summary>
     private static int _announced;
 
     private int _finished;
 
-    internal PoolRefreshSession(PoolAnchors anchors, object overlay, CancellationToken cancellationToken)
+    internal PoolRefreshSession(PoolAnchors anchors, object overlay, bool userInitiated, CancellationToken cancellationToken)
     {
         _anchors = anchors;
         Overlay = overlay;
+        _userInitiated = userInitiated;
         _callerToken = cancellationToken;
         _cancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         _cycle = PoolRoomStore.Instance.BeginCycle();
@@ -942,14 +1025,61 @@ internal sealed class PoolRefreshSession
     /// <summary>Set when the catalogue has no server at all, so the epilogue reports it instead of clearing the status line.</summary>
     internal bool NoServersKnown { get; private set; }
 
+    /// <summary>The fetches this round started: 0 when every cooling server was skipped (or no server is known).</summary>
+    internal int Attempted => Volatile.Read(ref _attempted);
+
+    /// <summary>Servers left out because of their failure cooldown. A manual round leaves none out.</summary>
+    internal int SkippedCooling => Volatile.Read(ref _skippedCooling);
+
+    /// <summary>True once the round is frozen: later accepts must be dropped, because its snapshot is being committed.</summary>
+    internal bool IsSealed
+    {
+        get
+        {
+            lock (_acceptGate)
+            {
+                return _sealed;
+            }
+        }
+    }
+
+    /// <summary>Stops the fan-out from adding to the round. Called when the round ceiling wins, before the commit.</summary>
+    internal void SealRound()
+    {
+        lock (_acceptGate)
+        {
+            _sealed = true;
+        }
+    }
+
+    /// <summary>Folds one finished fetch into the round unless it was sealed first. False means the round is frozen.</summary>
+    internal bool AcceptFetch(PoolServerFetch fetch)
+    {
+        lock (_acceptGate)
+        {
+            if (_sealed)
+            {
+                return false;
+            }
+
+            PoolServerCatalog.RecordRoomsFetch(fetch);
+            _cycle.Accept(_anchors, fetch);
+            return true;
+        }
+    }
+
     /// <summary>
     /// Commits the finished round and returns the list the overlay should hold. Called once per round, from the
     /// refresh's epilogue; a round that produced nothing keeps the previously published list.
     /// </summary>
     internal IReadOnlyList<object> CommitRound()
     {
-        _ = PoolRoomStore.Instance.Commit(_cycle, _anchors);
-        return PoolRoomStore.Instance.Rooms;
+        lock (_acceptGate)
+        {
+            _sealed = true;
+            _ = PoolRoomStore.Instance.Commit(_cycle, _anchors);
+            return PoolRoomStore.Instance.Rooms;
+        }
     }
 
     /// <summary>Starts the fan-out. Runs on the caller's thread and returns immediately.</summary>
@@ -1025,24 +1155,37 @@ internal sealed class PoolRefreshSession
             }
 
             var pending = new List<Task<PoolServerFetch>>(servers.Count);
+            int attempted = 0;
+            int skippedCooling = 0;
             foreach (PoolServer server in servers)
             {
-                if (PoolServerCatalog.IsCoolingDown(server))
+                if (!PoolRefreshFix.FetchesInRound(_userInitiated, PoolServerCatalog.IsCoolingDown(server)))
                 {
                     // A dead node would cost the round its full 2 s ceiling on every tick, so it sits out until its
                     // slot expires. Its rooms are not shown in the meantime: an unconfirmed room is a room nobody can
-                    // join, and the next round that reaches the server brings them back.
+                    // join, and the next round that reaches the server brings them back. A manual refresh is the player
+                    // asking again now: it looks at the node anyway, so a cooldown can never leave a click with zero
+                    // requests.
+                    skippedCooling++;
                     continue;
                 }
 
                 pending.Add(PoolRoomClient.FetchAsync(_anchors, server, PoolRoomClient.RefreshTimeoutMs, _cancellation.Token));
+                attempted++;
             }
+            Volatile.Write(ref _attempted, attempted);
+            Volatile.Write(ref _skippedCooling, skippedCooling);
 
-            // First answer wins the first paint: awaiting them one at a time is the whole point, Task.WhenAll here
-            // would reintroduce exactly the head-of-line wait this feature exists to remove.
+            // Answers are folded in completion order, but nothing is painted until the single commit in RefreshAsync.
+            // The round can be sealed while this loop is still waiting; a sealed round takes no more accepts.
             while (pending.Count > 0)
             {
                 Task<PoolServerFetch> finished = await Task.WhenAny(pending).ConfigureAwait(true);
+                if (IsSealed)
+                {
+                    break;
+                }
+
                 pending.Remove(finished);
                 if (finished.Status != TaskStatus.RanToCompletion)
                 {
@@ -1060,8 +1203,10 @@ internal sealed class PoolRefreshSession
                     continue;
                 }
 
-                PoolServerCatalog.RecordRoomsFetch(fetch);
-                _cycle.Accept(_anchors, fetch);
+                if (!AcceptFetch(fetch))
+                {
+                    break;
+                }
             }
         }
         catch (OperationCanceledException) when (_callerToken.IsCancellationRequested)

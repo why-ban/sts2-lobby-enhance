@@ -16,8 +16,10 @@ namespace Sts2LobbyEnhance;
 /// afterwards would shift every later reference.
 ///
 /// The view's own <c>CopyText</c> is computed in the constructor from the original spans and is not touched, so the
-/// whole-row copy still yields the untouched code. The capsule is plain coloured text and is deliberately not clickable
-/// yet; only "复制" carries a reference and lands here, where the meta is consumed and the raw code goes to the clipboard.
+/// whole-row copy still yields the untouched code. Both affordances carry a reference that lands in
+/// <c>MetaClickedPrefix</c>: the capsule's opens ChatInviteJoin's confirmation, and "复制" writes the raw code to the
+/// clipboard. The prefix also applies the phone tap gate there (see TouchChatScrollFix.IsMobileTapBlocked), because on a
+/// phone the label's selection is off and the engine emits meta_clicked after a drag or a long hold too.
 /// </summary>
 internal sealed class ChatInviteCardFix : ICompatFix
 {
@@ -118,8 +120,13 @@ internal sealed class ChatInviteCardFix : ICompatFix
             _shape = shape;
 
             // The join side is optional: without those anchors the capsule simply stays unclickable while 复制 keeps
-            // working, so a missing join anchor must not take the whole repair down
-            ChatInviteJoin.TryCapture(host, new List<string>());
+            // working, so a missing join anchor must not take the whole repair down. Its problems used to be dropped,
+            // which made the capsule silently plain text; keep the degradation but say once why.
+            var joinProblems = new List<string>();
+            if (!ChatInviteJoin.TryCapture(host, joinProblems))
+            {
+                WarnOnce("click-to-join is unavailable; missing: " + string.Join(", ", joinProblems));
+            }
 
             reason = string.Empty;
             return true;
@@ -369,18 +376,28 @@ internal sealed class ChatInviteCardFix : ICompatFix
             }
 
             string name = meta.ToString();
-            if (hook.JoinMetas.Contains(name))
-            {
-                return !ChatInviteJoin.Ask(view, hook.Server, hook.RoomId, hook.Password, hook.Capsule);
-            }
-
-            if (!hook.Metas.Contains(name))
+            bool isJoin = hook.JoinMetas.Contains(name);
+            if (!isJoin && !hook.Metas.Contains(name))
             {
                 return true;
             }
 
+            // On a phone the message label has selection disabled, so the engine emits meta_clicked on a release after
+            // a drag or a long hold as well. The upstream tap gesture that used to reject those lives in OnMetaClicked,
+            // which this prefix replaces - so apply the same 400 ms / 16 px rule here, and consume the click doing
+            // nothing when it is not a tap. Desktop never reaches the gate (IsMobileTapBlocked is false there).
+            if (TouchChatScrollFix.IsMobileTapBlocked(view))
+            {
+                return false;
+            }
+
+            if (isJoin)
+            {
+                return !ChatInviteJoin.Ask(view, hook.Server, hook.RoomId, hook.Password, hook.Capsule);
+            }
+
             DisplayServer.ClipboardSet(hook.Raw);
-            Flash(view);
+            Flash(view, hook);
             return false;
         }
         catch (Exception exception)
@@ -390,25 +407,43 @@ internal sealed class ChatInviteCardFix : ICompatFix
         }
     }
 
-    /// <summary>Brightens the row for a moment: the copy itself leaves no other trace on screen.</summary>
-    private static void Flash(Node view)
+    /// <summary>
+    /// Brightens the row for a moment: the copy itself leaves no other trace on screen. The value to go back to is
+    /// kept on the hook, not read from <c>Modulate</c> on every click: a second click inside the 0.14 s window used
+    /// to capture the already-brightened colour as the original and leave the row lit for good. A later click takes
+    /// over the pending timer through <see cref="CopyHook.FlashToken"/>; only the newest timer restores.
+    /// </summary>
+    private static void Flash(Node view, CopyHook hook)
     {
         if (view is not CanvasItem item || !GodotObject.IsInstanceValid(item))
         {
             return;
         }
 
-        Color original = item.Modulate;
+        Color original = hook.FlashOriginal ?? item.Modulate;
+        hook.FlashOriginal = original;
+        long token = ++hook.FlashToken;
         item.Modulate = new Color(1.9f, 1.9f, 1.9f, original.A);
         SceneTreeTimer? timer = view.GetTree()?.CreateTimer(CopyFlashSeconds);
         if (timer == null)
         {
-            item.Modulate = original;
+            if (token == hook.FlashToken)
+            {
+                hook.FlashOriginal = null;
+                item.Modulate = original;
+            }
+
             return;
         }
 
         timer.Timeout += () =>
         {
+            if (token != hook.FlashToken)
+            {
+                return;
+            }
+
+            hook.FlashOriginal = null;
             if (GodotObject.IsInstanceValid(item))
             {
                 item.Modulate = original;
@@ -580,6 +615,12 @@ internal sealed class ChatInviteCardFix : ICompatFix
         internal List<string> Metas { get; } = new();
 
         internal List<string> JoinMetas { get; } = new();
+
+        /// <summary>The modulate the row had before a copy flash; null when no flash is in progress.</summary>
+        internal Color? FlashOriginal { get; set; }
+
+        /// <summary>Bumped by every copy click, so only the latest pending timer restores the row.</summary>
+        internal long FlashToken { get; set; }
     }
 
     /// <summary>Every anchor this repair needs, resolved once in <see cref="Applies"/>.</summary>

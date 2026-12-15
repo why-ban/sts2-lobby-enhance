@@ -7,7 +7,7 @@ namespace Sts2LobbyEnhance;
 /// <summary>
 /// Every host-mod member the server pool touches, resolved once in Applies() and never again.
 ///
-/// One table for all three pool repairs on purpose: a captured anchor and a logged miss have to name the same
+/// One table for every pool repair on purpose: a captured anchor and a logged miss have to name the same
 /// member, otherwise "missing: X" from the refresh repair and "missing: X" from the join repair describe two
 /// different lookups. Metadata only: nothing here is invoked while capturing, and no host type is named with
 /// typeof.
@@ -31,6 +31,10 @@ internal sealed class PoolAnchors
     internal const string LeaseTypeName = "Sts2LanConnect.Scripts.LanConnectServerContextLease";
     internal const string ConstantsTypeName = "Sts2LanConnect.Scripts.LanConnectConstants";
     internal const string UiTextTypeName = "Sts2LanConnect.Scripts.LanConnectUiText";
+
+    /// <summary>0.6.5+ only: the record CreateRoomAsync asks which protocol profiles are available.</summary>
+    internal const string CreateProtocolAvailabilityTypeName =
+        "Sts2LanConnect.Scripts.LanConnectCreateProtocolAvailability";
 
     internal Type Overlay = null!;
 
@@ -179,6 +183,40 @@ internal sealed class PoolAnchors
     internal PropertyInfo? CapabilitiesTailMinimumClient;
 
     internal MethodInfo? GetSelectedCreateProtocolId;
+
+    /// <summary>
+    /// 0.6.5+ only: GetSelectedCreateProtocolId is gone. CreateRoomAsync now reads this nullable field and falls
+    /// back to the availability object's DefaultProtocolId when the selected value is not selectable.
+    /// </summary>
+    internal FieldInfo? SelectedCreateProtocolId;
+
+    /// <summary>0.6.5+ only: the instance method CreateRoomAsync calls to get the availability object.</summary>
+    internal MethodInfo? ResolveCurrentCreateProtocolAvailability;
+
+    internal Type? CreateProtocolAvailabilityType;
+
+    internal PropertyInfo? AvailabilityHasAnyAvailable;
+
+    internal PropertyInfo? AvailabilityDefaultProtocolId;
+
+    internal MethodInfo? AvailabilityIsSelectable;
+
+    // The create dialog's guard decision is the same member in 0.6.4 and 0.6.5-alpha.1; the Create scope requires it.
+    internal MethodInfo HandleCreateRoomGuardDecision = null!;
+
+    internal PropertyInfo GuardApplies = null!;
+
+    internal PropertyInfo GuardStatus = null!;
+
+    /// <summary>The dialog-open path a successful guard bypass takes; required by the Create scope only.</summary>
+    internal MethodInfo OpenCreateDialogInternal = null!;
+
+    /// <summary>0.6.4 only: decides which protocol the dialog resets to when it opens.</summary>
+    internal MethodInfo? CreateProtocolOfferCurrent;
+
+    internal MethodInfo? IsStandaloneTailRuntimeAvailable;
+
+    internal MethodInfo? IsCreateProtocolSelectable;
 
     internal MethodInfo? ProtocolProfileFromCreateId;
 
@@ -334,6 +372,7 @@ internal sealed class PoolAnchors
                 anchors.CreateRoom = ReflectScope.InstanceMethod(missing, anchors.Overlay, "CreateRoomAsync")!;
                 anchors.RequireSwitch(missing, host);
                 anchors.CaptureProtocolAnchors(missing, host);
+                anchors.CaptureCreateGuardAnchors(missing, host);
                 break;
 
             case PoolAnchorScope.CreatePicker:
@@ -529,6 +568,102 @@ internal sealed class PoolAnchors
     /// <summary>Whether this capture can switch the lobby server at all.</summary>
     internal bool CanSwitch => (SwitchWithContext ?? SwitchPlain) != null && RuntimeInstance != null;
 
+    /// <summary>Whether the dialog's protocol choice can be read: 0.6.4's getter, or 0.6.5's availability path.</summary>
+    internal bool HasProtocolResolution =>
+        GetSelectedCreateProtocolId != null
+        || (SelectedCreateProtocolId != null
+            && ResolveCurrentCreateProtocolAvailability != null
+            && AvailabilityHasAnyAvailable != null
+            && AvailabilityDefaultProtocolId != null
+            && AvailabilityIsSelectable != null);
+
+    /// <summary>
+    /// The protocol id CreateRoomAsync is about to hand BuildCreateRoomIntent, read the same way the host reads it.
+    ///
+    /// 0.6.4 answers GetSelectedCreateProtocolId() directly. 0.6.5 removed that method: the choice is the nullable
+    /// _selectedCreateProtocolId field resolved through LanConnectCreateProtocolAvailability (the explicit choice
+    /// when it is selectable, otherwise the availability default; null when no protocol is available at all).
+    /// Returns null on any miss; never guesses an id.
+    /// </summary>
+    internal int? ResolveCreateProtocolId(object overlay)
+    {
+        try
+        {
+            if (GetSelectedCreateProtocolId != null)
+            {
+                return GetSelectedCreateProtocolId.Invoke(overlay, null) is int legacy ? legacy : null;
+            }
+
+            if (!HasProtocolResolution)
+            {
+                return null;
+            }
+
+            object? availability = ResolveCurrentCreateProtocolAvailability!.Invoke(overlay, null);
+            if (availability == null)
+            {
+                return null;
+            }
+
+            bool hasAny = AvailabilityHasAnyAvailable!.GetValue(availability) is true;
+            int? selected = SelectedCreateProtocolId!.GetValue(overlay) is int chosen ? chosen : null;
+            bool selectedSelectable = selected.HasValue
+                && AvailabilityIsSelectable!.Invoke(availability, new object?[] { selected.Value }) is true;
+            int? fallback = AvailabilityDefaultProtocolId!.GetValue(availability) as int?;
+            return PickEffectiveCreateProtocolId(selected, selectedSelectable, hasAny, fallback);
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// 0.6.5's CreateRoomAsync selection rule: an explicit choice wins only while the availability says it is
+    /// selectable; otherwise the availability default is used, and with neither protocol available there is none.
+    /// </summary>
+    internal static int? PickEffectiveCreateProtocolId(
+        int? selected,
+        bool selectedSelectable,
+        bool hasAnyAvailable,
+        int? defaultProtocolId)
+    {
+        if (!hasAnyAvailable)
+        {
+            return null;
+        }
+
+        return selected.HasValue && selectedSelectable ? selected : defaultProtocolId;
+    }
+
+    /// <summary>
+    /// The 0.6.5+ availability answer, or null on a build with no such concept (0.6.4) or when it cannot be read.
+    /// Only false blocks the create switch: 0.6.5's CreateRoomAsync refuses that same click with its own error line
+    /// before it contacts any server, so switching first would only cost the player their current server.
+    /// </summary>
+    internal bool? CreateProtocolAvailable(object overlay)
+    {
+        try
+        {
+            if (ResolveCurrentCreateProtocolAvailability == null || AvailabilityHasAnyAvailable == null)
+            {
+                return null;
+            }
+
+            object? availability = ResolveCurrentCreateProtocolAvailability.Invoke(overlay, null);
+            if (availability == null)
+            {
+                return null;
+            }
+
+            return AvailabilityHasAnyAvailable.GetValue(availability) as bool?;
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
     /// <summary>
     /// The rest of the refresh this repair reproduces: the guard fields, the status and health updates and the current
     /// server's probe and announcement calls. All of them are required for the refresh scope, because a half-reproduced
@@ -584,7 +719,11 @@ internal sealed class PoolAnchors
         CapabilitiesLanMax = ReflectScope.PropertyOf(capabilities ?? typeof(object), "LanProtocolMax", missing);
         CapabilitiesTailMinimumClient = ReflectScope.PropertyOf(capabilities ?? typeof(object), "TailV1MinimumClientVersion", missing);
 
-        GetSelectedCreateProtocolId = ReflectScope.InstanceMethod(missing, Overlay, "GetSelectedCreateProtocolId");
+        // The old getter and the 0.6.5 availability API are alternatives, not both-must-exist anchors. Probe both
+        // without reporting, and let only the spelling this host actually has decide which is required.
+        GetSelectedCreateProtocolId = ReflectScope.InstanceMethod(
+            new List<string>(), Overlay, "GetSelectedCreateProtocolId");
+        CaptureCreateProtocolAvailability(host, missing, legacy: GetSelectedCreateProtocolId != null);
         ProtocolProfileFromCreateId = ReflectScope.StaticMethod(missing, Overlay, "ProtocolProfileFromCreateId", "System.Int32");
 
         Type? extensions = ReflectScope.HostType(host, "Sts2LanConnect.Scripts.LanConnectProtocolProfileExtensions", missing);
@@ -602,6 +741,167 @@ internal sealed class PoolAnchors
             ReflectScope.HostType(host, "Sts2LanConnect.Scripts.LanConnectTailRuntimeSupport", missing),
             "IsAvailable");
         TailLanProtocolVersion = ConstantInt(host, ConstantsTypeName, "TailLanProtocolVersion", missing);
+    }
+
+    /// <summary>
+    /// The create dialog's guard decision and the dialog-open path a successful bypass takes. 0.6.4 also needs the
+    /// helpers that decide the default protocol the dialog resets to when it opens; 0.6.5 resolves that through the
+    /// availability anchors captured by CaptureProtocolAnchors. Required for the Create scope only.
+    /// </summary>
+    private void CaptureCreateGuardAnchors(List<string> missing, Assembly host)
+    {
+        Type? health = ReflectScope.HostType(host, "Sts2LanConnect.Scripts.LobbyHealthResponse", missing);
+        if (health != null)
+        {
+            HandleCreateRoomGuardDecision = ReflectScope.Exact(
+                Overlay,
+                "HandleCreateRoomGuardDecision",
+                requireStatic: false,
+                new[] { health.FullName ?? string.Empty },
+                "System.Void",
+                missing)!;
+            ReflectScope.RequireParameterNames(missing, HandleCreateRoomGuardDecision, "health");
+
+            PropertyInfo? applies = ReflectScope.PropertyOf(health, "CreateRoomGuardApplies", missing);
+            if (applies != null && (applies.PropertyType != typeof(bool) || applies.GetGetMethod(true) == null))
+            {
+                missing.Add(health.FullName + ".CreateRoomGuardApplies (readable bool property)");
+                applies = null;
+            }
+
+            GuardApplies = applies!;
+
+            PropertyInfo? status = ReflectScope.PropertyOf(health, "CreateRoomGuardStatus", missing);
+            if (status != null && (status.PropertyType != typeof(string) || status.GetGetMethod(true) == null))
+            {
+                missing.Add(health.FullName + ".CreateRoomGuardStatus (readable string property)");
+                status = null;
+            }
+
+            GuardStatus = status!;
+        }
+
+        OpenCreateDialogInternal = ReflectScope.Exact(
+            Overlay,
+            "OpenCreateDialogInternal",
+            requireStatic: false,
+            Array.Empty<string>(),
+            "System.Void",
+            missing)!;
+
+        if (GetSelectedCreateProtocolId == null)
+        {
+            return;
+        }
+
+        Type? offer = ReflectScope.HostType(host, "Sts2LanConnect.Scripts.LanConnectProtocolOffer", missing);
+        if (offer == null)
+        {
+            return;
+        }
+
+        string offerName = offer.FullName ?? "Sts2LanConnect.Scripts.LanConnectProtocolOffer";
+        CreateProtocolOfferCurrent = ReflectScope.Exact(
+            offer,
+            "CreateCurrent",
+            requireStatic: true,
+            Array.Empty<string>(),
+            offerName,
+            missing);
+        IsStandaloneTailRuntimeAvailable = ReflectScope.Exact(
+            Overlay,
+            "IsStandaloneTailRuntimeAvailable",
+            requireStatic: true,
+            Array.Empty<string>(),
+            "System.Boolean",
+            missing);
+        IsCreateProtocolSelectable = ReflectScope.Exact(
+            Overlay,
+            "IsCreateProtocolSelectable",
+            requireStatic: true,
+            new[] { "System.Int32", offerName, "System.Boolean" },
+            "System.Boolean",
+            missing);
+    }
+
+    /// <summary>
+    /// Captures the 0.6.5+ protocol-availability members. They are only an error when the host has neither the old
+    /// getter nor this API: 0.6.4 does not have them, and a 0.6.5 host no longer has the getter. Everything is
+    /// shape-checked, because a same-named member with a different type would only fail inside a patch body.
+    /// </summary>
+    private void CaptureCreateProtocolAvailability(Assembly host, List<string> missing, bool legacy)
+    {
+        var gaps = new List<string>();
+        Type? availability = host.GetType(CreateProtocolAvailabilityTypeName, throwOnError: false, ignoreCase: false);
+        if (availability == null)
+        {
+            gaps.Add("type " + CreateProtocolAvailabilityTypeName);
+        }
+
+        const BindingFlags AnyInstance = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+
+        FieldInfo? selected = Overlay?.GetField("_selectedCreateProtocolId", AnyInstance);
+        if (selected == null)
+        {
+            gaps.Add(OverlayTypeName + "._selectedCreateProtocolId");
+        }
+        else if (selected.FieldType != typeof(int?))
+        {
+            gaps.Add(OverlayTypeName + "._selectedCreateProtocolId is " + selected.FieldType.Name + ", expected Nullable<Int32>");
+        }
+
+        MethodInfo? resolve = availability == null || Overlay == null
+            ? null
+            : Overlay.GetMethods(AnyInstance)
+                .FirstOrDefault(method => string.Equals(method.Name, "ResolveCurrentCreateProtocolAvailability", StringComparison.Ordinal)
+                                          && method.GetParameters().Length == 0
+                                          && method.ReturnType == availability);
+        if (resolve == null)
+        {
+            gaps.Add(OverlayTypeName + ".ResolveCurrentCreateProtocolAvailability() -> " + CreateProtocolAvailabilityTypeName);
+        }
+
+        PropertyInfo? hasAny = availability?.GetProperty("HasAnyAvailable", AnyInstance);
+        if (hasAny == null || hasAny.PropertyType != typeof(bool))
+        {
+            gaps.Add(CreateProtocolAvailabilityTypeName + ".HasAnyAvailable (bool)");
+        }
+
+        PropertyInfo? fallback = availability?.GetProperty("DefaultProtocolId", AnyInstance);
+        if (fallback == null || fallback.PropertyType != typeof(int?))
+        {
+            gaps.Add(CreateProtocolAvailabilityTypeName + ".DefaultProtocolId (Nullable<Int32>)");
+        }
+
+        MethodInfo? isSelectable = availability?
+            .GetMethods(AnyInstance)
+            .FirstOrDefault(method => string.Equals(method.Name, "IsSelectable", StringComparison.Ordinal)
+                                      && method.GetParameters().Length == 1
+                                      && method.GetParameters()[0].ParameterType == typeof(int?)
+                                      && method.ReturnType == typeof(bool));
+        if (isSelectable == null)
+        {
+            gaps.Add(CreateProtocolAvailabilityTypeName + ".IsSelectable(Nullable<Int32>) -> bool");
+        }
+
+        if (legacy)
+        {
+            // 0.6.4's getter is present; the old path stays authoritative and this API is not looked at.
+            return;
+        }
+
+        if (gaps.Count > 0)
+        {
+            missing.AddRange(gaps);
+            return;
+        }
+
+        SelectedCreateProtocolId = selected;
+        ResolveCurrentCreateProtocolAvailability = resolve;
+        CreateProtocolAvailabilityType = availability;
+        AvailabilityHasAnyAvailable = hasAny;
+        AvailabilityDefaultProtocolId = fallback;
+        AvailabilityIsSelectable = isSelectable;
     }
 
     /// <summary>
@@ -832,15 +1132,18 @@ internal sealed class PoolServer
     /// <summary>
     /// Round trip of the last request that actually answered: GET /rooms during a refresh, /peers/metrics during a
     /// create probe. A failed or timed-out probe leaves it alone, so null means "never measured", not "slow".
+    /// Zero is a real measurement (loopback / the same host) and is kept, like every other non-negative value.
     /// </summary>
     internal int? LatencyMs { get; set; }
 
     internal string GuardStatus { get; set; } = "allow";
 
     /// <summary>
-    /// When /peers/metrics was last attempted, answered or not. Deliberately NOT written by a /rooms fetch: the two
+    /// When /peers/metrics was last attempted, answered or not. A /rooms fetch never stamps it forward: the two
     /// probes answer different questions, and sharing one stamp is what let a failed room fetch masquerade as "probed
-    /// a moment ago" and keep GuardStatus at the seed default "allow".
+    /// a moment ago" and keep GuardStatus at the seed default "allow". A /rooms failure - and a later successful
+    /// fetch while the guard is still unknown - clears it, so the next create decision re-probes metrics for the
+    /// real guard instead of excluding the server for a whole ProbeTtlSeconds.
     /// </summary>
     internal DateTimeOffset ProbedAt { get; set; }
 
@@ -851,8 +1154,9 @@ internal sealed class PoolServer
     internal DateTimeOffset CooldownUntil { get; set; }
 
     /// <summary>
-    /// The rooms this server returned last time it answered. While it is cooling down those rows are still shown,
-    /// marked stale, so one dead node cannot make its rooms vanish from the stage for minutes.
+    /// The rooms from this server's last successful GET /rooms. Only the create dialog's player-count column reads
+    /// it; the room stage takes its rows from the current cycle (a cooling-down server contributes none there).
+    /// Cleared when a fetch fails, so a dead node's last count is shown as "— 人" instead of as a current number.
     /// </summary>
     internal IReadOnlyList<object>? LastRooms { get; set; }
 
@@ -1101,7 +1405,7 @@ internal static class PoolServerCatalog
     /// </summary>
     internal static void RecordMetricsProbe(PoolServer server, int? latencyMs, string? displayName, string? guardStatus)
     {
-        if (latencyMs is > 0)
+        if (latencyMs is >= 0)
         {
             server.LatencyMs = latencyMs;
         }
@@ -1142,18 +1446,30 @@ internal static class PoolServerCatalog
         if (fetch.Succeeded)
         {
             RegisterSuccess(server);
-            if (fetch.LatencyMs is > 0 and < PoolServerFetch.UnknownLatency)
+            if (fetch.LatencyMs is >= 0 and < PoolServerFetch.UnknownLatency)
             {
                 server.LatencyMs = fetch.LatencyMs;
             }
 
             server.LastRooms = fetch.Rooms;
+            if (string.Equals(server.GuardStatus, "unknown", StringComparison.OrdinalIgnoreCase))
+            {
+                // A preceding /rooms failure wrote "unknown" over the metrics-derived guard. The node answering
+                // again proves it is reachable, so leave the probe stamp cleared: the next create decision re-probes
+                // /peers/metrics and reads the real guard instead of excluding the server for ProbeTtlSeconds.
+                server.ProbedAt = default;
+            }
+
             return;
         }
 
-        // A failed fetch is not a measurement, and it is not evidence that the node can host: both stamps stay where
-        // they were, the guard becomes unknown, and the node starts (or continues) its cooldown.
+        // A failed fetch is not a measurement: the latency stays (null means never measured, not slow), the guard
+        // becomes unknown and the last room sample is dropped so its count is not presented as current. Clearing
+        // ProbedAt makes NeedsProbe true again - once the cooldown expires the next create decision re-asks
+        // /peers/metrics, which is the only answer allowed to restore a real guard status.
         server.GuardStatus = "unknown";
+        server.LastRooms = null;
+        server.ProbedAt = default;
         RegisterFailure(server);
     }
 
@@ -1474,8 +1790,8 @@ internal static class PoolServerCatalog
     /// <summary>
     /// Everything the pool has learned about a server has to survive a rebuild of the list it lives in. A seed rebuild
     /// runs every DiscoveryTtlSeconds and builds fresh PoolServer objects; carrying only the probe figures would reset
-    /// the cooldown ladder to its first step, drop the stale rooms of a dead node and throw away the create-side
-    /// capability cache.
+    /// the cooldown ladder to its first step, lose the last successful room sample the create picker prints and
+    /// throw away the create-side capability cache.
     /// </summary>
     private static void CarryState(PoolServer server, PoolServer previous)
     {

@@ -40,9 +40,23 @@ internal sealed class PoolCreateFix : ICompatFix
     /// never shares the probe's. Same cap as the cross-server join's forward switch.</summary>
     private const int SwitchTimeoutMs = 10_000;
 
+    /// <summary>The two create protocol ids the host's own constants name.</summary>
+    private const int CompatCreateProtocolId = 300;
+
+    private const int TailCreateProtocolId = 301;
+
     /// <summary>Re-entry gate for the reflective call into the original CreateRoomAsync.</summary>
     [ThreadStatic]
     private static bool _reentering;
+
+    /// <summary>One guard bypass at a time: the host callback is void, so the async continuation owns the entry.</summary>
+    private static int _guardBypassActive;
+
+    /// <summary>Read by the join prefix: a JOIN started while the bypass is probing or switching must not begin.</summary>
+    internal static bool IsGuardBypassActive => Volatile.Read(ref _guardBypassActive) != 0;
+
+    /// <summary>Lets the reflective replay of the host's own guard decision pass through our prefix.</summary>
+    private static int _guardOriginalCall;
 
     private static PoolAnchors? _anchors;
 
@@ -75,6 +89,21 @@ internal sealed class PoolCreateFix : ICompatFix
                 return false;
             }
 
+            // PoolAnchorScope.Create does not capture the host's _actionInFlight field (only Refresh does); the guard
+            // bypass's async continuation needs it after the host's own finally has cleared it.
+            if (anchors.ActionInFlight == null)
+            {
+                var missing = new List<string>();
+                FieldInfo? actionInFlight = ReflectScope.Field(missing, anchors.Overlay, "_actionInFlight");
+                if (actionInFlight == null)
+                {
+                    reason = "missing: " + string.Join(", ", missing);
+                    return false;
+                }
+
+                anchors.ActionInFlight = actionInFlight;
+            }
+
             _anchors = anchors;
             reason = string.Empty;
             return true;
@@ -99,10 +128,19 @@ internal sealed class PoolCreateFix : ICompatFix
                 priority = Priority.First
             });
 
+        harmony.Patch(
+            anchors.HandleCreateRoomGuardDecision,
+            prefix: new HarmonyMethod(typeof(PoolCreateFix), nameof(HandleCreateRoomGuardDecisionPrefix))
+            {
+                priority = Priority.First
+            });
+
         Entry.Info(
             "[server-pool] hosting now starts on the lowest-latency server that can host the dialog's protocol " +
             "profile and whose create guard allows it; a server whose /probe cannot confirm the profile is never " +
-            "chosen. Patched " + PoolAnchors.OverlayTypeName + ".CreateRoomAsync (LanConnectLobbyOverlay.cs:4401).");
+            "chosen. Patched " + PoolAnchors.OverlayTypeName + ".CreateRoomAsync and " +
+            PoolAnchors.OverlayTypeName + ".HandleCreateRoomGuardDecision (a blocked create guard is bypassed when " +
+            "another pooled server can host the protocol the dialog is about to select).");
     }
 
     // ReSharper disable once InconsistentNaming - Harmony binds these by their exact names.
@@ -169,13 +207,21 @@ internal sealed class PoolCreateFix : ICompatFix
 
     /// <summary>
     /// The refusals the host mod makes before it talks to any server: a game mode the player has not unlocked, an empty
-    /// room name, a multiplayer continue save, and an already hosted room. All of them are reads; a missing anchor means
-    /// "cannot tell" and the pre-check passes, because blocking a legitimate create is worse than an unnecessary switch.
+    /// room name, a multiplayer continue save, an already hosted room and (0.6.5+) no selectable create protocol.
+    /// All of them are reads; a missing anchor means "cannot tell" and the pre-check passes, because blocking a
+    /// legitimate create is worse than an unnecessary switch.
     /// </summary>
     private static bool CheapCreateChecksPass(PoolAnchors anchors, object overlay)
     {
         try
         {
+            // 0.6.5's CreateRoomAsync refuses this click before it contacts any server when neither protocol is
+            // available. Switching first would take the player off their server for a room that cannot be created.
+            if (anchors.CreateProtocolAvailable(overlay) is false)
+            {
+                return false;
+            }
+
             if (anchors.SelectedCreateGameMode != null
                 && anchors.ReadCreateGameModeAvailability != null
                 && anchors.IsCreateGameModeAvailable != null
@@ -498,10 +544,11 @@ internal sealed class PoolCreateFix : ICompatFix
     }
 
     /// <summary>
-    /// The canonical profile this create is going to ask for, derived the way upstream derives it: the dialog's
-    /// selected protocol id into a LanConnectProtocolProfile, then to its canonical wire string. The LAN protocol
-    /// version is the same value LanConnectProtocolOffer.CreateCurrent puts in the offer - the host mod's tail protocol
-    /// constant when the tail runtime is available, 0 otherwise.
+    /// The canonical profile this create is going to ask for, derived the way upstream derives it: the effective
+    /// protocol id (0.6.4's selected getter, or 0.6.5's availability-resolved selection) into a
+    /// LanConnectProtocolProfile, then to its canonical wire string. The LAN protocol version is the same value
+    /// LanConnectProtocolOffer.CreateCurrent puts in the offer - the host mod's tail protocol constant when the tail
+    /// runtime is available, 0 otherwise.
     ///
     /// Nothing here creates a protocol offer: CreateCurrent reads the game's message registry and native bus id and has
     /// no business running in a patch body before the create does.
@@ -510,14 +557,14 @@ internal sealed class PoolCreateFix : ICompatFix
     {
         try
         {
-            if (anchors.GetSelectedCreateProtocolId == null
+            if (!anchors.HasProtocolResolution
                 || anchors.ProtocolProfileFromCreateId == null
                 || anchors.ProfileToCanonical == null)
             {
                 return (null, 0);
             }
 
-            if (anchors.GetSelectedCreateProtocolId.Invoke(overlay, null) is not int protocolId)
+            if (anchors.ResolveCreateProtocolId(overlay) is not int protocolId)
             {
                 return (null, 0);
             }
@@ -610,6 +657,434 @@ internal sealed class PoolCreateFix : ICompatFix
             await create.ConfigureAwait(true);
         }
     }
+
+    /// <summary>
+    /// 0.6.4 and 0.6.5 reach this same decision after the health request: a block closes the create flow unless the
+    /// dialog has already been opened. When another pooled server can host the protocol the dialog is about to
+    /// select, switching to it replaces that block panel; every other answer (allow, unknown, no candidate, a failed
+    /// switch) is replayed through the host's own method so its text and buttons stay exactly what the host ships.
+    /// </summary>
+    public static bool HandleCreateRoomGuardDecisionPrefix(object? __instance, object? health)
+    {
+        bool tookBypass = false;
+        bool tookSwitch = false;
+        try
+        {
+            PoolAnchors? anchors = _anchors;
+            if (anchors == null || __instance == null || health == null
+                || Volatile.Read(ref _guardOriginalCall) != 0)
+            {
+                return true;
+            }
+
+            bool applies = anchors.GuardApplies.GetValue(health) is true;
+            string? status = anchors.GuardStatus.GetValue(health) as string;
+            if (!IsCreateGuardBlocked(applies, status))
+            {
+                return true;
+            }
+
+            if (Volatile.Read(ref _guardBypassActive) != 0)
+            {
+                PoolRefreshFix.SetStatus(__instance, "正在切换大厅服务器，请稍候…");
+                return false;
+            }
+
+            if (PoolServerSwitch.HasActiveRoomSession(anchors)
+                || PoolServerSwitch.HasActiveHostedRoom(anchors)
+                || PoolServerSwitch.SwitchInProgress(anchors)
+                || Volatile.Read(ref PoolServerSwitch.InFlight) != 0)
+            {
+                return true;
+            }
+
+            if (anchors.CreateProtocolAvailable(__instance) is false)
+            {
+                return true;
+            }
+
+            if (!TryResolveUpcomingCreateProtocol(anchors, __instance, out string profile, out int version))
+            {
+                return true;
+            }
+
+            if (Interlocked.Exchange(ref _guardBypassActive, 1) != 0)
+            {
+                PoolRefreshFix.SetStatus(__instance, "正在切换大厅服务器，请稍候…");
+                return false;
+            }
+
+            tookBypass = true;
+            if (Interlocked.Exchange(ref PoolServerSwitch.InFlight, 1) != 0)
+            {
+                Interlocked.Exchange(ref _guardBypassActive, 0);
+                tookBypass = false;
+                return true;
+            }
+
+            tookSwitch = true;
+            PoolRefreshFix.SetStatus(__instance, "当前服务器接近带宽上限，正在寻找可用的备用服务器…");
+            _ = RunGuardBypassAsync(anchors, __instance, health, profile, version);
+            return false;
+        }
+        catch (Exception exception)
+        {
+            if (tookSwitch)
+            {
+                Interlocked.Exchange(ref PoolServerSwitch.InFlight, 0);
+            }
+
+            if (tookBypass)
+            {
+                Interlocked.Exchange(ref _guardBypassActive, 0);
+            }
+
+            WarnOnce("guard-prefix", "the create guard bypass could not start, so the host's guard stands: " +
+                                     PoolRoomClient.Describe(exception));
+            return true;
+        }
+    }
+
+    internal static bool IsCreateGuardBlocked(bool guardApplies, string? guardStatus) =>
+        guardApplies && string.Equals(guardStatus, "block", StringComparison.OrdinalIgnoreCase);
+
+    internal static int? PickLegacyDefaultProtocolId(bool compatSelectable, bool tailSelectable) =>
+        compatSelectable
+            ? CompatCreateProtocolId
+            : tailSelectable
+                ? TailCreateProtocolId
+                : null;
+
+    /// <summary>
+    /// The protocol the dialog will select when it opens, not the one selected last time: OpenCreateDialogInternal
+    /// calls SelectDefaultCreateProtocol, which resets the choice to the availability default (0.6.5) or to
+    /// GetDefaultCreateProtocolId (0.6.4). Reading GetSelectedCreateProtocolId here would filter candidates by the
+    /// stale previous choice.
+    /// </summary>
+    private static bool TryResolveUpcomingCreateProtocol(
+        PoolAnchors anchors,
+        object overlay,
+        out string profile,
+        out int version)
+    {
+        profile = string.Empty;
+        version = 0;
+        try
+        {
+            int? protocolId;
+            if (anchors.ResolveCurrentCreateProtocolAvailability != null
+                && anchors.AvailabilityHasAnyAvailable != null
+                && anchors.AvailabilityDefaultProtocolId != null)
+            {
+                object? availability = anchors.ResolveCurrentCreateProtocolAvailability.Invoke(overlay, null);
+                if (availability == null
+                    || anchors.AvailabilityHasAnyAvailable.GetValue(availability) is not true)
+                {
+                    return false;
+                }
+
+                protocolId = anchors.AvailabilityDefaultProtocolId.GetValue(availability) as int?;
+            }
+            else
+            {
+                protocolId = ResolveLegacyDefaultProtocolId(anchors);
+            }
+
+            if (protocolId is not int id
+                || anchors.ProtocolProfileFromCreateId == null
+                || anchors.ProfileToCanonical == null)
+            {
+                return false;
+            }
+
+            object? resolved = anchors.ProtocolProfileFromCreateId.Invoke(null, new object?[] { id });
+            if (resolved == null)
+            {
+                return false;
+            }
+
+            string? canonical = anchors.ProfileToCanonical.Invoke(null, new object?[] { resolved }) as string;
+            if (string.IsNullOrWhiteSpace(canonical))
+            {
+                return false;
+            }
+
+            profile = canonical;
+            if (string.Equals(canonical, PoolServerCatalog.TailProfileCanonical, StringComparison.OrdinalIgnoreCase)
+                && anchors.TailRuntimeAvailable?.GetValue(null) is true)
+            {
+                version = anchors.TailLanProtocolVersion;
+            }
+
+            return true;
+        }
+        catch (Exception exception)
+        {
+            WarnOnce("guard-protocol", "the protocol the create dialog would select could not be resolved: " +
+                                       PoolRoomClient.Describe(exception));
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// 0.6.4's default: compatible when it is selectable, then Tail; both unavailable means no bypass (the real
+    /// GetDefaultCreateProtocolId would still answer 300 there, but that click can never create a room).
+    /// </summary>
+    private static int? ResolveLegacyDefaultProtocolId(PoolAnchors anchors)
+    {
+        if (anchors.CreateProtocolOfferCurrent == null
+            || anchors.IsStandaloneTailRuntimeAvailable == null
+            || anchors.IsCreateProtocolSelectable == null)
+        {
+            return null;
+        }
+
+        object? offer = anchors.CreateProtocolOfferCurrent.Invoke(null, null);
+        if (offer == null)
+        {
+            return null;
+        }
+
+        bool standalone = anchors.IsStandaloneTailRuntimeAvailable.Invoke(null, null) is true;
+        bool compatSelectable = anchors.IsCreateProtocolSelectable.Invoke(
+            null, new object?[] { CompatCreateProtocolId, offer, standalone }) is true;
+        bool tailSelectable = anchors.IsCreateProtocolSelectable.Invoke(
+            null, new object?[] { TailCreateProtocolId, offer, standalone }) is true;
+        return PickLegacyDefaultProtocolId(compatSelectable, tailSelectable);
+    }
+
+    private static async Task RunGuardBypassAsync(
+        PoolAnchors anchors,
+        object overlay,
+        object health,
+        string profile,
+        int version)
+    {
+        string before = string.Empty;
+        // The host clears _actionInFlight only after our prefix returns. Until a real await has suspended this task,
+        // the true value is the host's own create call, not a concurrent JOIN; only after that point it is a signal.
+        bool yielded = false;
+        try
+        {
+            before = PoolServerCatalog.CurrentBaseUrl(anchors);
+            IReadOnlyList<PoolServer> servers = PoolServerCatalog.GetServers(anchors);
+            using (var probeBudget = new CancellationTokenSource(ProbeTimeoutMs + 800))
+            {
+                Task probing = ProbeStaleAsync(anchors, servers, probeBudget.Token);
+                yielded |= !probing.IsCompleted;
+                await probing.ConfigureAwait(true);
+            }
+
+            if (!IsUsableOverlay(overlay))
+            {
+                return;
+            }
+
+            // The host's BeginCreateRoomFlowAsync finally cleared _actionInFlight right after our prefix returned; after
+            // a real await the buttons are live again and a same-server JOIN is not stopped by InFlight.
+            if (!GuardBypassContextClear(anchors, overlay, yielded))
+            {
+                AbandonGuardBypass(anchors, overlay, health, before);
+                return;
+            }
+
+            string current = PoolServerCatalog.CurrentBaseUrl(anchors);
+            List<PoolServer> candidates = servers
+                .Where(server => !PoolAddress.Same(server.BaseUrl, before))
+                .Where(server => !PoolAddress.Same(server.BaseUrl, current))
+                .Where(server => !PoolServerCatalog.IsCoolingDown(server))
+                .Where(server => PoolServerCatalog.CanHost(server, profile, version))
+                .OrderBy(server => server.LatencyMs!.Value)
+                .Take(MaxSwitchAttempts)
+                .ToList();
+
+            if (candidates.Count == 0)
+            {
+                CallOriginalGuardDecision(anchors, overlay, health);
+                return;
+            }
+
+            PoolServer? landed = null;
+            foreach (PoolServer candidate in candidates)
+            {
+                if (!IsUsableOverlay(overlay))
+                {
+                    return;
+                }
+
+                // Re-check right before every switch: a JOIN that began while probing or during the previous switch
+                // must not be cut off by a server switch.
+                if (!GuardBypassContextClear(anchors, overlay, yielded))
+                {
+                    AbandonGuardBypass(anchors, overlay, health, before);
+                    return;
+                }
+
+                if (PoolAddress.Same(PoolServerCatalog.CurrentBaseUrl(anchors), candidate.BaseUrl))
+                {
+                    landed = candidate;
+                    break;
+                }
+
+                PoolRefreshFix.SetStatus(overlay, "当前服务器接近带宽上限，正在切换到 " + ShortName(candidate.BaseUrl) + "…");
+                try
+                {
+                    using var switchBudget = new CancellationTokenSource(SwitchTimeoutMs);
+                    Task<object?> switching = PoolServerSwitch.SwitchAsync(anchors, candidate.BaseUrl, switchBudget.Token);
+                    yielded |= !switching.IsCompleted;
+                    object? lease = await switching.ConfigureAwait(true);
+                    PoolServerSwitch.DisposeLease(lease);
+                    PoolServerSwitch.RefreshServerUi(anchors, overlay);
+                }
+                catch (Exception exception)
+                {
+                    WarnOnce("guard-switch", "switching to a pooled server while the current one is over its create " +
+                                             "guard failed: " + PoolRoomClient.Describe(exception));
+                }
+
+                if (!IsUsableOverlay(overlay))
+                {
+                    return;
+                }
+
+                if (!GuardBypassContextClear(anchors, overlay, yielded))
+                {
+                    AbandonGuardBypass(anchors, overlay, health, before);
+                    return;
+                }
+
+                if (PoolAddress.Same(PoolServerCatalog.CurrentBaseUrl(anchors), candidate.BaseUrl))
+                {
+                    landed = candidate;
+                    break;
+                }
+            }
+
+            if (landed == null)
+            {
+                if (IsUsableOverlay(overlay))
+                {
+                    CallOriginalGuardDecision(anchors, overlay, health);
+                }
+
+                return;
+            }
+
+            if (!IsUsableOverlay(overlay))
+            {
+                return;
+            }
+
+            PoolRefreshFix.SetStatus(overlay, "已切换到 " + ShortName(landed.BaseUrl) + "，可以继续创建房间。");
+            anchors.OpenCreateDialogInternal.Invoke(overlay, null);
+        }
+        catch (Exception exception)
+        {
+            WarnOnce("guard-bypass", "the create guard bypass failed: " + PoolRoomClient.Describe(exception));
+            try
+            {
+                if (IsUsableOverlay(overlay)
+                    && PoolAddress.Same(PoolServerCatalog.CurrentBaseUrl(anchors), before))
+                {
+                    CallOriginalGuardDecision(anchors, overlay, health);
+                }
+            }
+            catch (Exception)
+            {
+                // The host panel is a fallback; a second failure must not escape a fire-and-forget task.
+            }
+        }
+        finally
+        {
+            Interlocked.Exchange(ref PoolServerSwitch.InFlight, 0);
+            Interlocked.Exchange(ref _guardBypassActive, 0);
+        }
+    }
+
+    /// <summary>
+    /// Pure gate for the async guard bypass: any of these four means the player (or another repair) now owns the
+    /// room context and the bypass must stand down without touching the server.
+    /// </summary>
+    internal static bool GuardBypassMustYield(
+        bool activeRoomSession,
+        bool activeHostedRoom,
+        bool switchInProgress,
+        bool actionInFlight) =>
+        activeRoomSession || activeHostedRoom || switchInProgress || actionInFlight;
+
+    /// <summary>
+    /// The same four signals against the live overlay. The host clears _actionInFlight only after our prefix
+    /// returns, so it is only a signal once a real await has suspended this task; until then the true value is the
+    /// host's own create call, not a concurrent JOIN.
+    /// </summary>
+    private static bool GuardBypassContextClear(PoolAnchors anchors, object overlay, bool includeActionInFlight)
+    {
+        bool actionInFlight = false;
+        if (includeActionInFlight)
+        {
+            try
+            {
+                actionInFlight = anchors.ActionInFlight.GetValue(overlay) is true;
+            }
+            catch (Exception)
+            {
+                // A field that cannot be read is the same signal the host does not publish: do not invent a reason to stop.
+            }
+        }
+
+        return !GuardBypassMustYield(
+            PoolServerSwitch.HasActiveRoomSession(anchors),
+            PoolServerSwitch.HasActiveHostedRoom(anchors),
+            PoolServerSwitch.SwitchInProgress(anchors),
+            actionInFlight);
+    }
+
+    /// <summary>
+    /// A concurrent action took over while the bypass awaited. Release via RunGuardBypassAsync's finally. While the
+    /// address is still the one the health answer described, replay the host's block panel; once a switch has
+    /// already landed, that panel would describe the wrong server and switching back would itself leave whatever
+    /// room or join is now active (SwitchCoreAsync leaves an active room), so only the bypass is cancelled.
+    /// </summary>
+    private static void AbandonGuardBypass(PoolAnchors anchors, object overlay, object health, string before)
+    {
+        if (!IsUsableOverlay(overlay))
+        {
+            return;
+        }
+
+        if (PoolAddress.Same(PoolServerCatalog.CurrentBaseUrl(anchors), before))
+        {
+            CallOriginalGuardDecision(anchors, overlay, health);
+        }
+    }
+
+    /// <summary>
+    /// Replays the host's own decision method (its block panel, text and buttons) on the calling thread. The
+    /// re-entry flag lets that reflective call pass through our prefix; it is not thread-static because the
+    /// continuation that gets here may not be the thread the click arrived on.
+    /// </summary>
+    private static void CallOriginalGuardDecision(PoolAnchors anchors, object overlay, object health)
+    {
+        Interlocked.Increment(ref _guardOriginalCall);
+        try
+        {
+            anchors.HandleCreateRoomGuardDecision.Invoke(overlay, new object?[] { health });
+        }
+        catch (Exception exception)
+        {
+            WarnOnce("guard-original", "the host's own create guard panel could not be shown: " +
+                                       PoolRoomClient.Describe(exception));
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _guardOriginalCall);
+        }
+    }
+
+    private static bool IsUsableOverlay(object overlay) =>
+        overlay is Godot.Node node
+        && Godot.GodotObject.IsInstanceValid(node)
+        && node.IsInsideTree();
 
     private static void WarnOnce(string signature, string message) =>
         PoolRefreshFix.WarnOnce(signature, message);

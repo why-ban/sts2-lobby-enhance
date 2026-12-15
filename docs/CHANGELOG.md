@@ -2,11 +2,50 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 的结构，版本号遵循语义化版本。
 
-## [2.3.0] - 2026-11-18
+## [2.3.0] - 2026-12-15（待上传）
 
-目标游戏 **0.113**；依赖 `sts2_lan_connect` **0.6.4**。修复项 **17 → 18**，Harmony 分组仍是 **9**。
+> 上一次已发布的版本是 **2.2.0**（2026-11-17）。**2.3.0 尚未上传**；本节是相对 2.2.0 的完整增量。
+> 目标游戏 **0.115.0**（Windows 实测；0.113.1 的元数据 / 安装 smoke 复核通过，完整 0.113 游戏进程本轮未重跑）；依赖 `sts2_lan_connect` **0.6.4**（manifest 的 `min_version`），本轮另在 **0.6.5-alpha.1** 上验证。
+> 修复项 **17 → 20**，Harmony 分组 **9 → 11**（新增 `game-0115-card-preview` / CardPreview 与 `game-0115-safe-abandon` / SafeAbandon）。
 
-相对 **2.2.0（已发布）** 的改动：
+### 游戏 0.115.0 的宿主 API 兼容（新增 19、20）
+
+- **`game-0115-card-preview`（新增）**：0.115 把 `CardModel.UpgradeInternal()` 改成 `UpgradeInternal(bool silent = false)`。宿主 0.6.4 / 0.6.5-alpha.1 的聊天卡片预览复制（`LanConnectItemModelResolver.ResolveCard` → `ILanConnectModelDbPort.CreateCardPreviewCopy`）仍引用无参旧签名，无法 JIT（断点扫描已证实两条 MemberRef 解析失败）。`Applies` 先预检 `ResolveCard` 的 IL 确有该端口调用（解码操作码 / 解析 token，缺失即 clean skip，不拖到 `Apply` 才失败，捕获异常也落成 skip 原因）；本项在 `ResolveCard` 上装 transpiler，只把那一次端口调用换成静态等价实现：`ToMutable()`，按升级等级调用 `UpgradeInternal`（游戏声明了 `bool` 重载时传 `false`，否则走旧无参）和 `FinalizeUpgradeInternal`。没有编译期绑定新签名，0.113 仍走旧签名。
+- **`game-0115-safe-abandon`（新增）**：0.115 给 `RunHistoryUtilities.CreateRunHistoryEntry(SerializableRun, bool, bool, PlatformType)` 增加了 `int dreadStreak`（在 `PlatformType` 前）。宿主 0.6.4 / 0.6.5-alpha.1 的多人「安全放弃」在 `AbandonCurrentRunAsync` 的状态机里直接调旧 4 参，无法 JIT。本项以 `Priority.First` prefix 接管入口，照宿主源码逐步执行（确认 → 安全读档 → 备份 → 读 Dread 连胜 → 进度 → 写历史 → Daily 上传 → 删档 → 清房间绑定 → 刷新按钮与提示）。`WriteAbandonedHistory` 让 0.115 分支先读 `AscensionHelper.GetDreadStreak(run)`、再 `UpdateProgressWithAbandonedRun`、最后写历史——与游戏原生放弃路径同序（进度更新会把联机 Dread 连胜清零），旧 4 参分支不读；其余步骤仍调用宿主自己的方法，只有历史写入按游戏声明的重载走反射。
+- **断点测试没有放宽**：`BreakpointRegressionTests` 仅当游戏确实声明新签名、不再声明旧重载、声明类型与失败类型都匹配（非 `MissingMethodException` / 同名不同声明类型不解释），并且对应的伴生修复已注册且已编译进 DLL 时，才把这两条 unresolved 引用判为「已解释」；不在旧的白名单里。新增 `Game0115CompatTests` 5 条（含两条安全放弃顺序测试）覆盖。
+
+### 宿主 0.6.5-alpha.1 兼容
+
+- 0.6.5 删除了 `LanConnectLobbyOverlay.GetSelectedCreateProtocolId`；`server-pool-create` / `server-pool-create-picker` 改为按能力探测 0.6.5 的 `LanConnectCreateProtocolAvailability`（`_selectedCreateProtocolId` 可空字段 + `ResolveCurrentCreateProtocolAvailability` + `HasAnyAvailable` / `DefaultProtocolId` / `IsSelectable`）解析「即将采用的有效协议」，两项在 0.6.5 上重新装上；协议都不可用时先不切服。
+- `new-protocol-only` 在 0.6.4 上行为不变（隐藏「联机协议」一节 + 读取点固定 301）；在 0.6.5 上只隐藏该节，**不再强写 301**（由宿主的协议可用性决定默认新协议、兼容回退或禁用建房）。
+- `roster-rebaseline` 在检测到宿主 0.6.5 的 verified-departure 成员（`RecordLobbyDeparture` / `RecordHostLobbyDeparture` / `ClearLobbyDepartureEvidence` / `_pendingDepartures`）时，减员（someoneGone）触发让给宿主，由它的校验决定；revision 跳号 / 重复快照触发保留（0.6.5 仍要求恰好 +1）。
+- 结果：20 项在 0.6.4 与 0.6.5-alpha.1 上都是 `applied=20[...] skipped=0[] failed=0`。0.6.5-alpha.1 只验证到安装 / 加载、smoke 与局部池 / 过载流程；**全部流量未验证**。
+
+### 服务器池与手动刷新
+
+- **手动刷新不再被冷却吞掉**：`userInitiated=true` 的轮次会询问处于失败冷却的服务器，自动轮仍跳过；全部服务器都在冷却时不再零请求报成功（提示保留上次列表并稍后重试）。
+- **整轮预算到点先封口再提交**：2500 ms 整轮预算先 seal 当前轮，晚到的抓取不再计入；提交与成败判定读同一份快照（消除 Accept 与 Commit 的竞态）。
+- **失败计数只在成功轮清零，且先清零再重绘**：`ConsecutiveRefreshFailures` 不再每轮无条件清零，>= 2 次连续失败可达（上游 ERROR / FAIL 状态恢复可达）；成功轮在 `RebuildRoomStage` / `UpdateHealthIndicator` 读该字段之前先清零，避免旧的 ERROR / RETRY 标签残留到下一轮。
+- **令牌只发给当前服务器**：池的 `LobbyApiClient` 只对配置指向的服务器携带 read / create token，其它服务器为空字符串。
+- **手动刷新有完成回执**：状态行显示「刷新完成：N 台服务器，M 间房」，有未响应时追加「（K 台未响应）」；自动轮仍按上游清空状态行。
+- **延迟与守护**：0 ms 延迟是有效测量（本地服务器可参与自动建房）；延迟只测请求不含构造 HttpClient；`/rooms` 失败会清掉 `LastRooms` 与 `ProbedAt`（建服选服不再显示过期人数，下一次决策会重新 `/peers/metrics`）；成功恢复后 guard 重新可探。另修正了多处与实现不符的注释。
+
+### 建房过载闸门（并入 `server-pool-create`）
+
+- `server-pool-create` 新增第二个接缝 `LanConnectLobbyOverlay.HandleCreateRoomGuardDecision`：仅当 `CreateRoomGuardApplies == true && CreateRoomGuardStatus == "block"` 时接管；池里存在另一台未冷却、能承载「对话框即将选择的默认协议」的服务器时，自动切换并打开建房面板；没有候选或切服失败则回放宿主原方法（原文案、原按钮不变）；allow / unknown 也原样放行。
+- 候选按延迟排序，最多尝试 **2** 台；prefix 同步段先检查并发 / 已有房间 / 主机房 / 切服进行中，每次 await（probe、切服）之后以及下一台切服之前重查「已有房间会话 / 主机房 / 切服中 / `_actionInFlight`」四信号（`_actionInFlight` 只在真实 await 之后才读，避免把宿主自己的 create 调用误当并发 JOIN）；命中任一即让路（地址未变回放宿主原面板，已切走则不再回切），新增 `GuardBypassMustYield` 全 16 组合测试。成功切换后有状态提示并在结束后清理 in-flight 标记。bypass 期间 `PoolJoinFix.BeginJoinPrefix` 在 lease 早退（`__args[3] != null`）与非池化房间早退之后、同服早返回之前加一道 `PoolCreateFix.IsGuardBypassActive` 门：池内普通 / 密码加入（含同服）被拦下并显示「正在切换大厅服务器，请稍候…」（返回已完成的 Task），不会在 probe / 切服 await 期间被放进来；带 lease 的邀请加入与非池化房间保持原来的放行语义（不吞租约、不假报 JoinStarted）。新增源码顺序测试 `TheGuardBypassGateComesBeforeTheSameServerEarlyReturnInBeginJoinPrefix`（同时断言门在 lease 早退之后）。
+
+### 聊天、触屏与局内提示
+
+- **手机点邀请胶囊 /「复制」也走点按门槛**：手机关闭选区后 `meta_clicked` 会无视位移与按住时长发出；现在 `MetaClickedPrefix` 先问 `TouchChatScrollFix.IsMobileTapBlocked`：长按 ≥ 400 ms 或拖动 > 16 px 后松手一律消费掉不动作（桌面不受影响）。触摸按下时记录起点与 `PressIndex`，`InputEventScreenDrag` 越过 16 px 打标记；当前手势由第一根手指独占，第二指按下会把该手势标成 moved（永不通过点按门槛），第二指抬起不会清掉第一指的状态（对齐上游 gesture 的 touchIndex 语义）。
+- **0.6.4 的局内聊天悬停改为每次 `RefreshFromSource` 读视口当前 hovered 控件**：外层链 `Ignore` 后 `MouseEntered` 到不了根，Stop 子控件（消息行 / 按钮等）也会截断祖先链，所以旧接线覆盖不全；现在每次 `RefreshFromSource` 读 `viewport.GuiGetHoveredControl()` 返回的缓存结果（鼠标下最深的非 Ignore 控件，不是每次重算 hit-test），再沿父链 `IsUnder` 判断是否属于 `_panelFrame` 或 `_toggleButton`，把结果交给宿主自己的 `SetPanelHovered(bool)`。0.6.5 有原生 `_frameHovered` 机制时完全不碰。
+- **连续点「复制」不再永久点亮**：闪光前把原始 `Modulate` 记在 `CopyHook`，每次点击递增 token，只让最新的 timer 恢复。
+- **邀请加入对齐宿主的并发语义**：切服前 / 后检查 `IsLobbyServerSwitchInProgress` 与 `lease.Token`，把 `GetRooms` / `BeginJoinRoomAsync` 绑到租约的取消 token；GetRooms 之后、判「房间不存在」之前、BeginJoin 之前与之后补 `ThrowIfCancellationRequested`。成功切服后刷新 `UpdateNetworkSummary` / `UpdateActionButtons` / `_serverBaseUrlInput.Text` 与状态行；`_busy`（含确认路径）会给玩家提示而不是吞掉点击，join 锚点捕获失败也会 WarnOnce。只有 `leaseToken` / `operationToken` 被取消时才提示「大厅服务器已切换」，其它 `OperationCanceledException`（例如 HttpClient 10 s 超时）走通用 `WarnOnce` + 失败提示。
+- **局内提示从标签到浮层根整条链设为 `Ignore`**（补记：`d0a7ce3`）：旧的按帧 / 「以为已收起」判据的机器删掉，也不再有平台分支；构建完 UI 后一次设置。附带：邀请胶囊两侧补空格、复制文字颜色加深、房间名超过 10 字截断；胶囊三态改用「本轮该服是否应答」区分「过时的房间」与「暂时无法确认」。
+- **局内收起面板 / 隐藏气泡不再吃右上角按钮的点击**（补记：`bb464f8`）：`RoomOverlayOpen` 为 false 时把面板子树保存原 `MouseFilter` 并设为 `Ignore`，展开时逐个恢复；`RoomChatToggleButton` 不可见时同样处理它的 wrapper 子树，恢复时写回原值。已报告上游 issue #49。
+- **长按多久都不落回引用预览**（补记：`c560b1f` + 第二轮复审）：`AllowsTap(elapsed, moved)` 只看「位移 < 16 px 且按住 < 400 ms」，按住再久（包括超过 5 秒）松手都算长按，不再有时长兜底；若 release 丢失，下一次同 index 的 press 或超过 5 秒的旧手势会把旧标记清掉并重新开始新手势，5 秒窗口内另一根手指按下仍按上游语义取消当前手势（保留第一指标记并标 moved）。
+
+### 2.3.0 初版（2026-11-18）已包含的玩家可见变化
 
 - **手机端彻底去掉选区与复制**：长按不再把消息变成选中态、也不复制任何文字；按住 400 ms 后抬手不再打开引用预览（更短的点击仍然打开）。消息行那条"白框画到聊天窗口外面"的焦点描边一并根治：焦点样式被清空，行仍然可以获得焦点。
 - **新增：大厅频道聊天里点邀请码就能进房**：`STS2INV:` 开头的邀请码显示成彩色胶囊（房间名 · 模式 · 人数），点它弹一次确认框，确认后切到邀请指向的服务器、复核房间还在、再走大厅自己的加入流程；胶囊右边有独立的「复制」复制原始邀请码。胶囊状态完全读大厅自己的房间快照（不发任何请求），随快照自动更新；房间从快照里消失时显示「过时的房间（无法加入）」。
@@ -15,6 +54,10 @@
 **内部整理（不改变玩家可见行为）**：邀请胶囊的 `_Ready` 锚点改成必需锚点（缺失即 clean skip，不再打一行警告后继续装一半）；
 点击加入时创建的 `LobbyApiClient` 改为在 `finally` 里释放；邀请加入补了重入检查；
 `touch-chat-scroll` 的按下计时表补了残留清理与 5 秒上限。
+
+**测试与门禁（2026-12-15，最终）**：`dotnet test` **105 通过 / 0 失败 / 0 跳过**（17 个测试类；ledger 37/37）。本轮新增测试类用例数：`PoolRefreshCoreTests` 7、`PoolServerCatalogTests` 3、`ChatGestureRegressionTests` 9、`Protocol065CompatibilityTests` 4、`RosterRebaseline065Tests` 2、`CreateGuardBypassTests` 14、`Game0115CompatTests` 5。build 0 警告 0 错误；smoke 在 0.6.4（30 条接缝）与 0.6.5-alpha.1（29 条接缝）上均 `OK (20 fixes applied from sts2_lobby_enhance.dll)`、exit 0；上传包验收 35/35；**0.113.1 的元数据 / 安装 smoke 复核通过**（0.113.1 `sts2.dll` + host 0.6.4 → `OK (20 fixes applied ...)`、exit 0、30 条接缝全 PATCHED；refcheck 对 patch genuine=0 / generic=0 / unexplained=0，host 0.6.4 / 0.6.5 genuine=0）。
+
+**验证边界（诚实标注）**：已证实的是 Windows 桌面版 0.115.0 隔离 shadow 下 host 0.6.4 / 0.6.5-alpha.1 的真实启动（`applied=20 ... skipped=0 failed=0`）、smoke、`dotnet test` 105/105（ledger 37/37），以及本地 fixture 的池刷新 / 手动刷新 / 告警切服日志。**0.113.1 的元数据 / 安装 smoke 复核通过**（见上）；**完整 0.113 游戏进程本轮未重跑**。两项 0.115 兼容补丁的 MemberRef 解析、`Applies()`/`Apply()` 与锚点已证实，**行为仍只做元数据 / 轻量测试**（`Game0115CompatTests` 5 条等）；**在真机上点开聊天卡片预览、点一次「安全放弃」走完整流程没有实测**。**Android 真机本轮未验证；0.6.5-alpha.1 的全部流量未验证。**
 
 ## [2.2.0] - 2026-11-17
 

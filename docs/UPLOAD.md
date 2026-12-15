@@ -169,7 +169,7 @@ cd <解压目录>
 | # | 位置 | 怎么变 | 漏改的后果 |
 |---|------|--------|-----------|
 | 1 | `src/Sts2LobbyEnhance/sts2_lobby_enhance.json` 的 `"version"` | **手工** | 游戏与工坊内容里仍是旧版本号 |
-| 2 | `tests/Sts2LobbyEnhance.Tests/ReleasePackageTests.cs` 中 `ContentShipsThePatchManifest` 的 `Assert.Equal("2.0.0", …)` | **手工**（唯一被机器强制的一处） | `dotnet test` 直接失败 |
+| 2 | `tests/Sts2LobbyEnhance.Tests/ReleasePackageTests.cs` 中 `ContentShipsThePatchManifest` 的 `Assert.Equal("2.3.0", …)` | **手工**（唯一被机器强制的一处） | `dotnet test` 直接失败 |
 | 3 | `packaging/content/sts2_lobby_enhance.json` | 自动：`build-content.ps1` 从 #1 复制 | — |
 | 4 | `src/Sts2LobbyEnhance/Sts2LobbyEnhance.csproj` 的 `Version`/`FileVersion`/`AssemblyVersion`/`InformationalVersion` | 自动：csproj 在求值期从 #1 读取 `version` | 出货 DLL 的 FileVersion 与发布版本脱节（1.5.0 之前就是这样：清单 1.5.0、DLL 自报 1.0.0.0，崩溃报告会指向一个从未发布的版本） |
 | 5 | 发布包文件名 `dist/sts2-lobby-enhance-v<version>.zip` | 自动：`tools/pack-release` 用 #1 的版本拼名 | — |
@@ -212,6 +212,8 @@ cd <解压目录>
 >
 > 2026-11-15 实测基线：**线上是 2.0.0**，`time_updated = 2026-11-15T06:38:05Z`，`file_size = 160,841 B`。
 
+> 此后 **2.1.0 / 2.2.0 已发布**（见 9.4 的发布记录）；**2.3.0 尚未上传**，所以这一版的 `changeNote` 对比基准是 **2.2.0**。
+
 **已发布的更新说明改不了**：Steam 把它绑在那一次提交上，没有「编辑历史更新说明」的接口。
 要更正只能在**下一次**提交时写对；如果把同一份内容再提交一次，会多出一条更新记录。
 
@@ -230,6 +232,9 @@ cd <解压目录>
    `dotnet test` 必须是 **0 skipped**。有跳过就说明游戏依赖型用例没跑（`GameDependentCoverageTests`
    会因为这一点直接失败），"全绿"必须在"全跑过"的前提下才成立。
 
+   当前基线（2.3.0，2026-12-15 最终门禁）：`dotnet test` **105 通过 / 0 失败 / 0 跳过**（17 个测试类，ledger 37/37）；
+   smoke 在 host 0.6.4 与 0.6.5-alpha.1 上都要打印 `OK (20 fixes applied from sts2_lobby_enhance.dll)`（0.6.4 检查 30 条接缝、0.6.5-alpha.1 检查 29 条）。
+
    另外**手工**跑三个离线探针（各几秒，需要游戏目录；不放进 `dotnet test`，因为它们要加载真实二进制）：
 
    - `dotnet run --project tools/roster-probe -c Release` —— 期望 `OK: unpatched rejects …, patched accepts …`
@@ -237,6 +242,11 @@ cd <解压目录>
    - `dotnet run --project tools/savebinding-probe -c Release` —— 期望五种情形与发布记录一致
 
    它们验的是这几项修复的**行为**，而 `smoke-test` 只验接缝挂没挂上——这是两者互补的地方。
+
+   > **上传器目录**：`pack-upload-kit.ps1` 的 `-UploaderSource` 默认是 `%TEMP%\sts2uploader\extracted`；2026-12-15 核查该目录不存在。
+   > 本机门禁改传 `-UploaderSource D:\zhuanban\sts2m\work\lead\_uploader-source-2.3.0`（三件套齐全，`steam_appid.txt=2868840`；
+   > `ModUploader.exe` 13,430,023 B，FileVersion 1.0.0.0 / ProductVersion `1.0.0+4c4db126…`，是否官方 v0.2.0 未确证）。
+   > 不传 `-UploaderSource` 且默认目录仍缺 `ModUploader.exe` 时，打包第 1 步就会退出。
 3. 打包发布件 —— **只准用这一条命令**（输入写死为 `packaging/content`，会自校验并打印 size/sha256）：
 
    ```powershell
@@ -265,8 +275,10 @@ cd <解压目录>
 `workspace 带上了条目 ID 3839101755（上传是更新，不会新建条目）`。
 `tests` 里的 `WorkshopItemIdIsRecordedSoAnUpdateNeverCreatesASecondItem` 把这条钉死。
 
-**依据强度（诚实标注）：** 本机现在**有**上传器副本（`%TEMP%\sts2uploader\extracted`，
-v0.2.0）。"没有 `mod_id.txt` 就新建条目"这条行为已从**二进制里的命令行帮助原文**核对过，不是推测：
+**依据强度（诚实标注）：** 2026-12-15 核查时 `%TEMP%\sts2uploader\extracted` 已不存在；本机现有一份三件套在
+`work/lead/_uploader-source-2.3.0`（`ModUploader.exe` + `steam_api64.dll` + `steam_appid.txt`=2868840；
+FileVersion 1.0.0.0 / ProductVersion `1.0.0+4c4db126…`，是否即官方 v0.2.0 **未确证**）。
+本轮 `pack-upload-kit.ps1` 用 `-UploaderSource` 指向它。"没有 `mod_id.txt` 就新建条目"这条行为已从**二进制里的命令行帮助原文**核对过，不是推测：
 
 ```
 The ID of the workshop item to update. If this is not specified, we'll look for mod_id.txt in the
@@ -319,7 +331,7 @@ workspace. If it is also not present, a new item is created.
    - "必需物品"里能看到 `sts2_lan_connect`（3749766330）；
    - 可见性是 **Public** —— `packaging/workshop.json` 写的就是 `public`，**一次上传即公开**，
      没有"先私有看一眼再公开"这一步（作者 2026-11-14 明确要求直接公开）。
-2. 用另一个账号或本机订阅一次，验证能正常下载并加载（日志出现 `[lobby-enhance] ... applied=5 ... failed=0`）。
+2. 用另一个账号或本机订阅一次，验证能正常下载并加载（日志出现 `[lobby-enhance] ... applied=20 ... failed=0`）。
 3. 如果 Steam 提示需要先接受工坊法律协议，请在浏览器里接受后重新上传：
    `https://steamcommunity.com/sharedfiles/workshoplegalagreement`
 5. **上传账号必须拥有本游戏。** 2026-11-14 实测：在没有 AppID 2868840 许可的账号上，
@@ -427,7 +439,7 @@ sts2-lobby-enhance-upload-kit/
 | 2.2.0 上传时用的包 | 6,509,614 B · sha256 `DD9C2DE048CFEB61734F61B4D17572B7B14BD6F8C040F8CB4DD091CC1356E8E2`（本地已被后续构建覆盖，数值留档） |
 | 2.2.0 发布包（留档） | 150,206 B · sha256 `D600E02DA784DF447693B60227538E5D43CE8DC78AFB7DA8FF536DA18A6C2006` |
 | 2.2.0 内容 | 386,043 B = dll 345,088 + 清单 1,050 + LICENSE 35,825 + NOTICES 4,080 |
-| **2.3.0（当前，待上传）** | release `dist\sts2-lobby-enhance-v2.3.0.zip` **160,164 B** · sha256 `C18BAB082AFAD4B553CBC99C6796ADC76361830D3E303A9DB4755EA63E8213ED`；内容 **413,179 B** = dll 372,224 + 清单 1,050 + LICENSE 35,825 + NOTICES 4,080；kit **6,519,003 B** · sha256 `926487E9FB2D736F60AFB2308FAD3CA24BFE492EE29D05657B41743A847E002E`（35/35 通过） |
+| **2.3.0（当前，待上传）** | release `dist\sts2-lobby-enhance-v2.3.0.zip` **175,963 B** · sha256 `9BC704CB0765E9D8F5C34CD6E0BD93E2A03205D1D7921D76E2871B6FE58C0844`；内容 **459,771 B** = dll 418,816 + 清单 1,050 + LICENSE 35,825 + NOTICES 4,080（dll sha256 `576AFEB99CEDDD2A800197183486D2F2D5D72B9DFAB6C4D42589D80EA8E1FF6C`）；kit **6,513,249 B** · sha256 `3CA69F88B2FA6127BC57A6CF399877DC74BF1375A8383E4D99D2C6F539BC5D86`（最终门禁后；35/35 通过） |
 | 首次上传内容（1.7.0） | 226,838 B = dll 186,368 + 清单 651 + LICENSE 35,825 + NOTICES 3,994 |
 | 2.0.0 内容 | 160,841 B = dll 120,320 + 清单 702 + LICENSE 35,825 + NOTICES 3,994 |
 | 可见性 | public（页面匿名可访问、有订阅按钮） |

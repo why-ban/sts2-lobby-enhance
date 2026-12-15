@@ -828,7 +828,7 @@ internal sealed class CreateServerPickerSection
     }
 
     private string LatencyLabel(PoolServer server) =>
-        server.LatencyMs is { } latency and > 0 and < PoolServerFetch.UnknownLatency
+        server.LatencyMs is { } latency and >= 0 and < PoolServerFetch.UnknownLatency
             ? latency + " ms"
             : "未测";
 
@@ -836,14 +836,14 @@ internal sealed class CreateServerPickerSection
     {
         try
         {
-            if (_anchors.GetSelectedCreateProtocolId == null
+            if (!_anchors.HasProtocolResolution
                 || _anchors.ProtocolProfileFromCreateId == null
                 || _anchors.ProfileToCanonical == null)
             {
                 return (null, 0);
             }
 
-            if (_anchors.GetSelectedCreateProtocolId.Invoke(_overlay, null) is not int protocolId)
+            if (_anchors.ResolveCreateProtocolId(_overlay) is not int protocolId)
             {
                 return (null, 0);
             }

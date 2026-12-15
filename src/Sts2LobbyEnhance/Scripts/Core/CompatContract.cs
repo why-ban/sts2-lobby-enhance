@@ -40,7 +40,19 @@ internal enum FixGroup
     /// Announcement fetching. Separate from <see cref="Pool"/> so a change to the announcement client costs the
     /// announcement fetch, not the room list
     /// </summary>
-    Announce
+    Announce,
+
+    /// <summary>
+    /// Chat card item previews: the host item resolver's port call is redirected to the game's
+    /// <c>CardModel.UpgradeInternal</c> overload that this build declares
+    /// </summary>
+    CardPreview,
+
+    /// <summary>
+    /// Multiplayer safe-abandon flow: the host's history write is adapted to the
+    /// <c>RunHistoryUtilities.CreateRunHistoryEntry</c> overload that this build declares
+    /// </summary>
+    SafeAbandon
 }
 
 /// <summary>

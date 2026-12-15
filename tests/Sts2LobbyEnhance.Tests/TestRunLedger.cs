@@ -58,7 +58,12 @@ internal static class TestRunLedger
         "Sts2LobbyEnhance.Tests.TailRosterContractTests.BindingDictionaryCarriesTheRosterAuthority",
         "Sts2LobbyEnhance.Tests.TailRosterContractTests.RosterAuthorityStateExposesAnInstanceReset",
         "Sts2LobbyEnhance.Tests.TailRosterContractTests.TailRuntimeExposesTheMessageBusResolver",
-        "Sts2LobbyEnhance.Tests.TailRosterContractTests.TailRuntimeExposesTheSharedSingleton"
+        "Sts2LobbyEnhance.Tests.TailRosterContractTests.TailRuntimeExposesTheSharedSingleton",
+        "Sts2LobbyEnhance.Tests.Game0115CompatTests.AbandonFlowLegacyDoesNotReadDreadStreak",
+        "Sts2LobbyEnhance.Tests.Game0115CompatTests.AbandonFlowReadsDreadStreakBeforeProgressUpdate",
+        "Sts2LobbyEnhance.Tests.Game0115CompatTests.BreakpointToleranceStaysConditionalOnNewGameSignaturesAndBuiltFix",
+        "Sts2LobbyEnhance.Tests.Game0115CompatTests.BuiltPatchBindsNeitherChangedGameSignatureDirectly",
+        "Sts2LobbyEnhance.Tests.Game0115CompatTests.OtherDeclaringTypeWithSameSimpleNameIsNotExplained"
     ];
 
     internal static int ExpectedGameDependentTestCount => ExpectedGameDependentTests.Length;

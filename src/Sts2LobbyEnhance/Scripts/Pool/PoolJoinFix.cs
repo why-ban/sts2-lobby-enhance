@@ -120,6 +120,17 @@ internal sealed class PoolJoinFix : ICompatFix
                 return true;
             }
 
+            // A guard bypass is probing or switching the server right now (PoolCreateFix._guardBypassActive). Only a
+            // pooled room reaches here: a lease, a non-pooled room and a missing room returned above untouched. The
+            // host does not consult IsLobbyServerSwitchInProgress from BeginJoinRoomAsync (nor CanJoinRoom), so the
+            // same-server early return below would let a JOIN start and the switch would then interrupt it.
+            if (PoolCreateFix.IsGuardBypassActive)
+            {
+                PoolRefreshFix.SetStatus(__instance, "正在切换大厅服务器，请稍候…");
+                __result = Task.CompletedTask;
+                return false;
+            }
+
             string current = PoolServerCatalog.CurrentBaseUrl(anchors);
             if (current.Length == 0 || PoolAddress.Same(origin.BaseUrl, current))
             {

@@ -1,20 +1,28 @@
 """Generates packaging/image.png, the Steam Workshop cover for this mod.
 
 Run from anywhere:  python packaging/make-image.py
-Pillow only -- no other dependencies, no external art assets: every shape is drawn here.
-Output is deterministic (no randomness, no timestamps), so re-running it yields identical bytes.
 
-The layout targets the 512x512 preview that Steam shows at roughly 120 px wide, so the title is
-large and the feature list uses one short line per row (<= 13 CJK glyphs, >= 22 px at 1x).
-Everything is drawn on a 4x canvas and downsampled once, which is what keeps the strokes, the
-glow and the CJK glyph edges clean.
+Design: "纸上开黑" (paper lobby) — a warm cream / dark-ink / coral editorial poster:
+oversized CJK display type, a coral marker block with ink lettering, a fan of three room
+cards on a yellow disc, and a dark-green ticket footer. The artwork deliberately carries no
+version numbers (mod, game or host): versions age badly and belong in the Workshop
+description, not in the art. The only digit displayed is the 2 in the game name.
+
+Pillow only: every shape is drawn here, with no external or generated art asset. Output is
+deterministic (no randomness, no timestamps) and is drawn on a 4x canvas before one LANCZOS
+downsample. The 512px cover targets the ~120px preview Steam shows in a Workshop list.
+
+Fonts: Noto Sans SC VF (Black / Bold weights) and Rubik Bold from C:/Windows/Fonts. The
+fixed layout was measured against those local font files; a missing font stops with a clear
+message rather than silently changing the composition.
 """
 
 from __future__ import annotations
 
-import json
+import hashlib
 import math
 import sys
+from functools import lru_cache
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
@@ -22,409 +30,461 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont
 PREVIEW = 512
 SCALE = 4
 SIZE = PREVIEW * SCALE
-
-# --- palette (deep wood / blood, warm gold) ---------------------------------
-BG_TOP = (30, 17, 15)
-BG_BOTTOM = (8, 6, 7)
-GOLD_LIGHT = (255, 222, 156)
-GOLD = (241, 178, 78)
-GOLD_DEEP = (198, 126, 34)
-GOLD_DIM = (126, 92, 42)
-CREAM = (240, 232, 218)
-MUTED = (158, 139, 116)
-CARD_FILL_TOP = (44, 29, 27)
-CARD_FILL_BOTTOM = (25, 17, 16)
-CARD_EDGE = (78, 55, 37)
-CHIP_BG = (17, 11, 10)
-DARK = (10, 6, 6)
-
-MANIFEST = Path(__file__).resolve().parent / "content" / "sts2_lobby_enhance.json"
-
-
-def manifest_version() -> str:
-    """The cover carries the version that actually ships, so a bump cannot leave this image behind."""
-    try:
-        data = json.loads(MANIFEST.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as error:
-        raise SystemExit(
-            f"Cannot read the mod version from {MANIFEST}: {error}. "
-            "Run pwsh -NoProfile -File packaging/build-content.ps1 first."
-        )
-    version = str(data.get("version") or "").strip()
-    if not version:
-        raise SystemExit(f"{MANIFEST} has no 'version' string.")
-    return version
-
-
-# --- layout (all values are 1x, multiplied by SCALE when drawn) -------------
-TITLE = "游戏大厅增强"
-SUBTITLE = f"Game Lobby Enhance  ·  v{manifest_version()}  ·  联机大厅扩展"
-EYEBROW = "SLAY THE SPIRE 2   ·   v0.113"
-FOOTER = "需游戏大厅 0.6.4  ·  联机双方都要安装"
-
-PILL_TOP, PILL_HEIGHT, PILL_TEXT = 22, 30, 20
-TITLE_CY, TITLE_SIZE = 96, 62
-SUBTITLE_CY, SUBTITLE_SIZE = 148, 20
-DIVIDER_Y = 174
-CARD_X0, CARD_X1 = 34, 478
-CARD_TOP, CARD_HEIGHT, CARD_GAP = 184, 40, 5
-CARD_TEXT_X = 90
-CARD_TEXT_SIZE = 21
-FOOTER_CY, FOOTER_SIZE = 474, 20
-
-FEATURES = [
-    ("play", "结算页一键新开", " 全房回准备页"),
-    ("bolt", "踢人不废房", " 掉线也能开"),
-    ("restart", "读档免排队", " 不必按顺序"),
-    ("grid", "所有服务器房间", " 一个列表"),
-    ("funnel", "相同版本筛选", " 建房可选服"),
-    ("phone", "手机滑聊天", " 长按不误触"),
-]
-
+TARGET = Path(__file__).resolve().parent / "image.png"
 FONT_DIR = Path("C:/Windows/Fonts")
-FONT_STACKS = {
-    "cjk_bold": ["msyhbd.ttc", "msyh.ttc", "simhei.ttf", "msjhbd.ttc"],
-    "cjk": ["msyh.ttc", "simhei.ttf", "msjh.ttc"],
-    "latin_bold": ["segoeuib.ttf", "seguisb.ttf", "arialbd.ttf"],
-}
-
-_cache: dict[tuple[str, int], ImageFont.FreeTypeFont] = {}
-_used: dict[str, str] = {}
+CN_FONT = FONT_DIR / "NotoSansSC-VF.ttf"
+LATIN_FONT = FONT_DIR / "Rubik-Bold.ttf"
+USED_FONTS: set[str] = set()
 
 
-def font(kind: str, size: int) -> ImageFont.FreeTypeFont:
-    key = (kind, size)
-    if key in _cache:
-        return _cache[key]
-    for name in FONT_STACKS[kind]:
-        path = FONT_DIR / name
-        if not path.exists():
-            continue
+def sc(v: float) -> int:
+    """1x layout value -> 4x canvas pixel coordinate."""
+    return int(round(v * SCALE))
+
+
+def scb(x: float, y: float) -> tuple[int, int]:
+    return (sc(x), sc(y))
+
+
+def clamp(v, low=0, high=255):
+    return max(low, min(high, int(round(v))))
+
+
+def blend(c1, c2, t):
+    return tuple(clamp(a + (b - a) * t) for a, b in zip(c1, c2))
+
+
+@lru_cache(maxsize=256)
+def font(kind: str, size: float, weight: str = "Bold"):
+    """Font sizes are in 1x pixels; returns a 4x canvas face."""
+    px_size = max(1, sc(size))
+    if kind == "cn":
         try:
-            face = ImageFont.truetype(str(path), size)
-        except OSError:
-            continue
-        _cache[key] = face
-        _used.setdefault(kind, name)
+            face = ImageFont.truetype(str(CN_FONT), px_size)
+            face.set_variation_by_name(weight)
+        except (OSError, ValueError) as exc:
+            raise SystemExit(
+                f"Cannot load the required Chinese font {CN_FONT} (weight {weight!r}): {exc}. "
+                "Install Noto Sans SC VF, or update CN_FONT in make-image.py."
+            )
+        USED_FONTS.add(CN_FONT.name)
         return face
-    raise SystemExit(
-        "No usable font found for "
-        + kind
-        + ". Expected one of: "
-        + ", ".join(FONT_STACKS[kind])
-    )
+    if kind == "rubik":
+        try:
+            face = ImageFont.truetype(str(LATIN_FONT), px_size)
+        except OSError as exc:
+            raise SystemExit(
+                f"Cannot load the required Latin font {LATIN_FONT}: {exc}. "
+                "Install Rubik Bold, or update LATIN_FONT in make-image.py."
+            )
+        USED_FONTS.add(LATIN_FONT.name)
+        return face
+    raise KeyError(kind)
 
 
-def px(value: float) -> int:
-    """Converts a 1x layout value to the 4x canvas."""
-    return int(round(value * SCALE))
+def ink_bbox(text: str, face, stroke: int = 0):
+    probe = ImageDraw.Draw(Image.new("L", (1, 1)))
+    return probe.textbbox((0, 0), text, font=face, stroke_width=sc(stroke) if stroke else 0)
 
 
-# --- painting helpers -------------------------------------------------------
+def ink_size(text: str, face, stroke: int = 0):
+    b = ink_bbox(text, face, stroke)
+    return b[2] - b[0], b[3] - b[1]
 
 
-def vertical_gradient(width: int, height: int, top, bottom, gamma: float = 1.0) -> Image.Image:
-    strip = Image.new("RGB", (1, height))
+def draw_ink(draw: ImageDraw.ImageDraw, x: float, top: float, text: str, face, fill,
+             align: str = "left"):
+    """Draw text with its true ink box starting at (x, top), all in 1x units."""
+    b = ink_bbox(text, face)
+    w, h = b[2] - b[0], b[3] - b[1]
+    xp = sc(x)
+    if align == "center":
+        xp -= w / 2
+    elif align == "right":
+        xp -= w
+    yp = sc(top)
+    draw.text((xp - b[0], yp - b[1]), text, font=face, fill=fill)
+    return (xp / SCALE, yp / SCALE, (xp + w) / SCALE, (yp + h) / SCALE)
+
+
+def tracked_width(text: str, face, spacing: float):
+    d = ImageDraw.Draw(Image.new("L", (1, 1)))
+    return sum(d.textlength(ch, font=face) for ch in text) + sc(spacing) * (len(text) - 1)
+
+
+def draw_tracked(draw, x: float, top: float, text: str, face, fill, spacing: float,
+                 align: str = "left"):
+    """Letter-spaced text aligned by its ink top; x may be a left, centre or right edge."""
+    b = ink_bbox(text, face)
+    total = tracked_width(text, face, spacing)
+    if align == "center":
+        pen = sc(x) - total / 2
+    elif align == "right":
+        pen = sc(x) - total
+    else:
+        pen = sc(x) - b[0]
+    d0 = ImageDraw.Draw(Image.new("L", (1, 1)))
+    baseline = sc(top) - b[1]
+    for ch in text:
+        draw.text((pen, baseline), ch, font=face, fill=fill, anchor="ls")
+        pen += d0.textlength(ch, font=face) + sc(spacing)
+    return total / SCALE
+
+
+def make_vertical_gradient(w: int, h: int, stops):
+    """Vertical RGB gradient from [(0..1, (r,g,b)), ...] stops."""
+    strip = Image.new("RGB", (1, h))
     load = strip.load()
-    span = max(1, height - 1)
-    for y in range(height):
-        t = (y / span) ** gamma
-        load[0, y] = tuple(int(round(a + (b - a) * t)) for a, b in zip(top, bottom))
-    return strip.resize((width, height), Image.BILINEAR)
+    for y in range(h):
+        t = y / max(1, h - 1)
+        a, b = stops[0], stops[-1]
+        for i in range(len(stops) - 1):
+            if stops[i][0] <= t <= stops[i + 1][0]:
+                a, b = stops[i], stops[i + 1]
+                break
+        local_t = 0.0 if b[0] == a[0] else (t - a[0]) / (b[0] - a[0])
+        load[0, y] = blend(a[1], b[1], local_t)
+    return strip.resize((w, h), Image.Resampling.BILINEAR)
 
 
-def vertical_gradient_in(size: int, y0: int, y1: int, top, bottom) -> Image.Image:
-    """Full-canvas gradient whose top colour sits at y0 and bottom colour at y1."""
-    strip = Image.new("RGB", (1, size))
-    load = strip.load()
-    span = max(1, y1 - y0)
-    for y in range(size):
-        t = min(1.0, max(0.0, (y - y0) / span))
-        load[0, y] = tuple(int(round(a + (b - a) * t)) for a, b in zip(top, bottom))
-    return strip.resize((size, size), Image.BILINEAR)
+def color_layer(size, color, mask):
+    layer = Image.new("RGBA", size, tuple(color[:3]) + (255,))
+    layer.putalpha(mask)
+    return layer
 
 
-def radial_mask(size: int, cx: float, cy: float, rx: float, ry: float, blur: float) -> Image.Image:
-    mask = Image.new("L", (size, size), 0)
-    ImageDraw.Draw(mask).ellipse((cx - rx, cy - ry, cx + rx, cy + ry), fill=255)
-    return mask.filter(ImageFilter.GaussianBlur(blur))
+def add_glow(img: Image.Image, cx: float, cy: float, rx: float, ry: float,
+             color, strength: float, blur: float):
+    """Soft elliptical light, computed at 1x and scaled up."""
+    mask = Image.new("L", (PREVIEW, PREVIEW), 0)
+    ImageDraw.Draw(mask).ellipse((cx - rx, cy - ry, cx + rx, cy + ry), fill=int(255 * strength))
+    mask = mask.filter(ImageFilter.GaussianBlur(blur))
+    layer = Image.new("RGBA", (PREVIEW, PREVIEW), tuple(color[:3]) + (0,))
+    layer.putalpha(mask)
+    img.alpha_composite(layer.resize(img.size, Image.Resampling.BICUBIC))
 
 
-def paint(image: Image.Image, mask: Image.Image, colour, strength: float = 1.0) -> None:
-    tint = Image.new("RGB", image.size, colour)
-    image.paste(tint, (0, 0), mask.point(lambda v: int(v * strength)))
+def add_mask_layer(img: Image.Image, mask: Image.Image, color, strength: float = 1.0):
+    m = mask.point(lambda v: int(v * strength))
+    img.alpha_composite(color_layer(img.size, color, m))
 
 
-def text_mask(size: int, xy, text: str, face, anchor: str) -> Image.Image:
-    mask = Image.new("L", (size, size), 0)
-    ImageDraw.Draw(mask).text(xy, text, font=face, fill=255, anchor=anchor)
+def add_rotated(img: Image.Image, local: Image.Image, center: tuple[float, float], angle: float):
+    """Rotate a hi-res local object around its centre and alpha-composite it."""
+    rotated = local.rotate(angle, resample=Image.Resampling.BICUBIC, expand=True)
+    cx, cy = sc(center[0]), sc(center[1])
+    layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
+    layer.paste(rotated, (int(round(cx - rotated.width / 2)), int(round(cy - rotated.height / 2))))
+    img.alpha_composite(layer)
+
+
+def text_alpha_mask(x: float, top: float, text: str, face, align: str = "left"):
+    mask = Image.new("L", (SIZE, SIZE), 0)
+    draw_ink(ImageDraw.Draw(mask), x, top, text, face, 255, align=align)
     return mask
 
 
-def draw_spaced(draw: ImageDraw.ImageDraw, cy: float, text: str, face, fill, spacing: float) -> float:
-    widths = [draw.textlength(char, font=face) for char in text]
-    total = sum(widths) + spacing * (len(text) - 1)
-    x = (SIZE - total) / 2
-    for char, width in zip(text, widths):
-        draw.text((x, cy), char, font=face, fill=fill, anchor="lm")
-        x += width + spacing
-    return total
+def ellipse_bbox(cx: float, cy: float, rx: float, ry: float | None = None):
+    if ry is None:
+        ry = rx
+    return (sc(cx - rx), sc(cy - ry), sc(cx + rx), sc(cy + ry))
 
 
-# --- icons (drawn inside a 30x30 chip, centred on cx/cy) --------------------
+# ---------------------------------------------------------------------------
+# Original vector art: room cards, badge, icons and the composition itself.
+# ---------------------------------------------------------------------------
 
 
-def icon_bolt(draw, cx, cy, s, colour, w) -> None:
-    points = [
-        (0.20, -1.00), (-0.56, 0.12), (-0.06, 0.12),
-        (-0.20, 1.00), (0.56, -0.14), (0.06, -0.14),
+def _star4(draw, cx, cy, r_out, r_in, fill, rotation=-90):
+    pts = []
+    for i in range(8):
+        r = r_out if i % 2 == 0 else r_in
+        a = math.radians(rotation + i * 45)
+        pts.append((sc(cx + math.cos(a) * r), sc(cy + math.sin(a) * r)))
+    draw.polygon(pts, fill=fill)
+
+
+def _mini_room_card(fill, accent, ring_fill, variant=0):
+    """A 4x local 'lobby room card' for the editorial direction."""
+    w, h = sc(76), sc(102)
+    local = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    d = ImageDraw.Draw(local)
+    ink = (19, 58, 52, 255)
+    # hard offset ink shadow
+    d.rounded_rectangle((sc(2), sc(3), w - sc(2), h - sc(1)), radius=sc(13), fill=(19, 58, 52, 255))
+    d.rounded_rectangle((sc(1), sc(1), w - sc(8), h - sc(8)), radius=sc(12), fill=tuple(fill) + (255,),
+                        outline=ink, width=sc(2.6))
+    # little cream inset frame + top row
+    d.rounded_rectangle((sc(8), sc(8), w - sc(15), h - sc(15)), radius=sc(8), outline=tuple(ring_fill) + (170,), width=sc(1.0))
+    d.ellipse((sc(14), sc(15), sc(25), sc(26)), fill=tuple(ring_fill) + (255,), outline=ink, width=sc(1.5))
+    d.rounded_rectangle((sc(31), sc(17), sc(50), sc(21)), radius=sc(2), fill=ink)
+    d.rounded_rectangle((sc(31), sc(24), sc(42), sc(27)), radius=sc(1.5), fill=tuple(ring_fill) + (170,))
+    # main glyph: three seats in a loose triangle or a room arch
+    if variant == 0:
+        # white doorway with warm sun inside
+        d.rounded_rectangle((sc(25), sc(38), sc(48), sc(70)), radius=sc(10), fill=tuple(ring_fill) + (255,), outline=ink, width=sc(1.8))
+        d.rectangle((sc(25), sc(57), sc(48), sc(70)), fill=tuple(ring_fill) + (255,))
+        d.rectangle((sc(39), sc(57), sc(48), sc(70)), fill=ink)
+        d.ellipse((sc(38.2), sc(59), sc(41.8), sc(62.6)), fill=tuple(ring_fill) + (255,))
+    elif variant == 1:
+        for ox, oy, rr in [(-13, -1, 6.5), (10, -1, 6.5), (-2, 10, 6.5)]:
+            d.ellipse((sc(37 + ox - rr), sc(52 + oy - rr), sc(37 + ox + rr), sc(52 + oy + rr)),
+                      fill=tuple(accent) + (255,), outline=ink, width=sc(1.6))
+        d.rounded_rectangle((sc(19), sc(68), sc(59), sc(72)), radius=sc(2), fill=ink)
+    else:
+        # bold invite bubble
+        d.rounded_rectangle((sc(15), sc(40), sc(58), sc(64)), radius=sc(10), fill=(255, 245, 222, 255), outline=ink, width=sc(1.8))
+        d.polygon([(sc(24), sc(63)), (sc(23), sc(74)), (sc(36), sc(63))], fill=(255, 245, 222, 255), outline=ink)
+        d.line((sc(24), sc(62), sc(23), sc(73)), fill=(255, 245, 222, 255), width=sc(2))
+        d.line((sc(30), sc(52), sc(44), sc(52)), fill=ink, width=sc(2))
+        d.line((sc(30), sc(58), sc(38), sc(58)), fill=(240, 86, 44, 255), width=sc(1.7))
+    # bottom small status lines
+    d.rounded_rectangle((sc(15), sc(79), sc(46), sc(83)), radius=sc(2), fill=ink)
+    d.rounded_rectangle((sc(49), sc(79), sc(57), sc(83)), radius=sc(2), fill=tuple(accent) + (255,))
+    # round clip
+    mask = Image.new("L", (w, h), 0)
+    ImageDraw.Draw(mask).rounded_rectangle((sc(1), sc(1), w - sc(8), h - sc(8)), radius=sc(12), fill=255)
+    local.putalpha(mask)
+    return local
+
+
+def _b_badge(img, x, y, w, h, text, angle=-2.0):
+    f = font("cn", 19, "Bold")
+    bw, bh = sc(w), sc(h)
+    local = Image.new("RGBA", (bw + sc(14), bh + sc(14)), (0, 0, 0, 0))
+    d = ImageDraw.Draw(local)
+    pad = sc(7)
+    ink = (19, 58, 52, 255)
+    d.rounded_rectangle((pad + sc(2), pad + sc(4), pad + bw + sc(2), pad + bh + sc(4)), radius=sc(h / 2), fill=(19, 58, 52, 180))
+    d.rounded_rectangle((pad, pad, pad + bw, pad + bh), radius=sc(h / 2), fill=(247, 198, 70, 255), outline=ink, width=sc(2.2))
+    # phone icon
+    d.rounded_rectangle((pad + sc(13), pad + sc(10.5), pad + sc(25), pad + sc(34.5)), radius=sc(4),
+                        outline=ink, width=sc(2.0))
+    d.line((pad + sc(17), pad + sc(29), pad + sc(21), pad + sc(29)), fill=ink, width=sc(1.3))
+    d.text((pad + sc(33), pad + bh / 2 - sc(0.2)), text, font=f, fill=ink, anchor="lm")
+    # shadow
+    shadow = Image.new("L", img.size, 0)
+    probe = Image.new("L", (bw + sc(14), bh + sc(14)), 0)
+    probe.paste(local.getchannel("A"), (sc(3), sc(5)))
+    probe = probe.filter(ImageFilter.GaussianBlur(sc(2.0)))
+    shadow.paste(probe, (sc(x - 7), sc(y - 7)))
+    add_mask_layer(img, shadow, (24, 52, 44), 0.28)
+    add_rotated(img, local, (x + w / 2, y + h / 2), angle)
+
+
+def _b_icon_block(img, cx, cy, kind, colour=(248, 205, 94, 255), ink=(19, 58, 52, 255)):
+    layer = Image.new("RGBA", (SIZE, SIZE), (0, 0, 0, 0))
+    d = ImageDraw.Draw(layer)
+    if kind == "grid":
+        s, gap = 10.5, 3.4
+        for ox, oy in [(-s - gap / 2, -s - gap / 2), (gap / 2, -s - gap / 2),
+                       (-s - gap / 2, gap / 2), (gap / 2, gap / 2)]:
+            d.rounded_rectangle((sc(cx + ox), sc(cy + oy), sc(cx + ox + s), sc(cy + oy + s)),
+                                radius=sc(2.4), outline=colour, width=sc(2.2))
+    elif kind == "filter":
+        pts = [(cx - 11, cy - 9), (cx + 11, cy - 9), (cx + 3, cy + 1), (cx + 3, cy + 11),
+               (cx - 3, cy + 7), (cx - 3, cy + 1)]
+        d.polygon([scb(*p) for p in pts], fill=colour)
+        # little coral notch to add colour
+        d.ellipse((sc(cx + 6), sc(cy - 12), sc(cx + 12), sc(cy - 6)), fill=(240, 86, 44, 255))
+    elif kind == "ticket":
+        d.rounded_rectangle((sc(cx - 12), sc(cy - 8), sc(cx + 12), sc(cy + 8)), radius=sc(4),
+                            fill=colour)
+        d.rectangle((sc(cx - 2), sc(cy - 8), sc(cx - 1), sc(cy + 8)), fill=(19, 58, 52, 255))
+        d.line((sc(cx + 3), sc(cy), sc(cx + 8), sc(cy)), fill=(19, 58, 52, 255), width=sc(2))
+        d.line((sc(cx + 6), sc(cy - 2), sc(cx + 8), sc(cy)), fill=(19, 58, 52, 255), width=sc(2))
+        d.line((sc(cx + 6), sc(cy + 2), sc(cx + 8), sc(cy)), fill=(19, 58, 52, 255), width=sc(2))
+    elif kind == "replay":
+        d.arc(ellipse_bbox(cx, cy, 11, 11), 42, 310, fill=colour, width=sc(2.5))
+        d.polygon([(sc(cx + 10), sc(cy - 9.5)), (sc(cx + 5.2), sc(cy - 7.0)), (sc(cx + 10.6), sc(cy - 3.4))], fill=colour)
+        d.polygon([(sc(cx - 3.8), sc(cy - 5.4)), (sc(cx - 3.8), sc(cy + 5.4)), (sc(cx + 5.2), sc(cy))],
+                  fill=(248, 239, 218, 255))
+    img.alpha_composite(layer)
+
+
+def build():
+    ink = (19, 58, 52)
+    coral = (240, 87, 45)
+    paper_top = (249, 241, 226)
+    paper_bottom = (237, 222, 196)
+    gold = (247, 198, 70)
+
+    img = Image.new("RGBA", (SIZE, SIZE), paper_top + (255,))
+    img.alpha_composite(make_vertical_gradient(SIZE, SIZE, [
+        (0.0, paper_top), (0.55, (246, 235, 215)), (1.0, paper_bottom)
+    ]).convert("RGBA"))
+
+    # soft warm sun patches in the paper (keeps the large flat colour alive)
+    add_glow(img, 422, 214, 150, 150, (255, 209, 107), 0.33, 32)
+    add_glow(img, 85, 378, 160, 90, (255, 235, 186), 0.25, 34)
+
+    # subtle print-dot fields (deterministic coordinates, no random module)
+    dots = Image.new("RGBA", (SIZE, SIZE), (0, 0, 0, 0))
+    dd = ImageDraw.Draw(dots)
+    # top-right halftone patch
+    for gy in range(8):
+        for gx in range(10):
+            x = 338 + gx * 14.6
+            y = 62 + gy * 11.4
+            r = max(0.0, 2.5 - gy * 0.23 - gx * 0.12)
+            if r > 0.4:
+                dd.ellipse(ellipse_bbox(x + (gy % 2) * 6.4, y, r), fill=(236, 120, 63, int(50 + 11 * (gy < 4))))
+    # bottom-left faint halftone below the block/tagline
+    for gy in range(3):
+        for gx in range(8):
+            x = 28 + gx * 12 + (gy % 2) * 5
+            y = 325 + gy * 12
+            r = 1.2 - gy * 0.22
+            if r > 0.2:
+                dd.ellipse(ellipse_bbox(x, y, r), fill=(19, 58, 52, 20))
+    img.alpha_composite(dots)
+
+    # --- overline ----------------------------------------------------------
+    top_layer = Image.new("RGBA", (SIZE, SIZE), (0, 0, 0, 0))
+    td = ImageDraw.Draw(top_layer)
+    latin = font("rubik", 13.5)
+    lw = draw_tracked(td, 30, 21, "SLAY THE SPIRE 2", latin, ink + (255,), 1.9)
+    td.line((sc(30 + lw + 12), sc(21 + 13), sc(30 + lw + 31), sc(21 + 13)), fill=ink + (150,), width=sc(1.4))
+    draw_tracked(td, 30 + lw + 38, 21, "联机扩展", font("cn", 14, "Bold"), coral + (255,), 1.5)
+    img.alpha_composite(top_layer)
+
+    # phone-friendly sticker: slightly rotated, top-right
+    _b_badge(img, 360, 15, 126, 38, "手机友好", angle=-2.2)
+
+    # big warm yellow disc behind the room-card fan
+    disc = Image.new("RGBA", (SIZE, SIZE), (0, 0, 0, 0))
+    dd = ImageDraw.Draw(disc)
+    dcx, dcy, dr = 405.0, 222.0, 91.0
+    dd.ellipse(ellipse_bbox(dcx + 3, dcy + 5, dr + 1), fill=(19, 58, 52, 40))
+    dd.ellipse(ellipse_bbox(dcx, dcy, dr), fill=gold + (255,), outline=ink + (255,), width=sc(3.0))
+    dd.ellipse(ellipse_bbox(dcx, dcy, dr - 7.5), outline=(255, 245, 219, 130), width=sc(1.1))
+    # a few bold sparkles and an orbit ring
+    dd.arc(ellipse_bbox(dcx, dcy, dr + 10, dr + 10), 220, 305, fill=coral + (200,), width=sc(2.4))
+    _star4(dd, 468, 145, 11, 3.6, ink + (255,))
+    _star4(dd, 340, 289, 7, 2.5, coral + (255,))
+    dd.ellipse(ellipse_bbox(479, 281, 3.4), fill=ink + (255,))
+    img.alpha_composite(disc)
+
+    # fanned room cards, all local 4x objects
+    card_specs = [
+        (-18.0, 373.0, 224.0, (132, 209, 188), (255, 244, 220), 1),
+        (1.5, 404.0, 221.0, (255, 243, 217), (240, 87, 45), 0),
+        (18.0, 438.0, 230.0, (240, 87, 45), (255, 243, 217), 2),
     ]
-    draw.polygon([(cx + x * s, cy + y * s) for x, y in points], fill=colour)
+    for angle, cx, cy, fill, ring_fill, variant in card_specs:
+        card = _mini_room_card(fill, coral if fill != coral else ink, ring_fill, variant)
+        # dark soft-ish offset shadow tied to the card
+        rotated = card.rotate(angle, resample=Image.Resampling.BICUBIC, expand=True)
+        probe = Image.new("L", img.size, 0)
+        probe.paste(rotated.getchannel("A"), (sc(cx) - rotated.width // 2 + sc(3), sc(cy) - rotated.height // 2 + sc(5)))
+        add_mask_layer(img, probe.filter(ImageFilter.GaussianBlur(sc(2.2))), (19, 58, 52), 0.32)
+        add_rotated(img, card, (cx, cy), angle)
 
+    # --- headline ----------------------------------------------------------
+    t1_top = 57.0
+    t1_face = font("cn", 96, "Black")
+    # soft paper-tone shadow (small, keeps the crisp printed look)
+    t1_mask = text_alpha_mask(26, t1_top, "游戏大厅", t1_face)
+    sh = Image.new("L", (SIZE, SIZE), 0)
+    sh.paste(t1_mask, (sc(4), sc(4)))
+    add_mask_layer(img, sh.filter(ImageFilter.GaussianBlur(sc(0.4))), (204, 128, 66), 0.26)
+    b1 = draw_ink(ImageDraw.Draw(img), 26, t1_top, "游戏大厅", t1_face, ink + (255,))
 
-def arrow_head(draw, tip, direction, length, half_width, colour) -> None:
-    dx, dy = direction
-    norm = math.hypot(dx, dy) or 1.0
-    dx, dy = dx / norm, dy / norm
-    base_x, base_y = tip[0] - dx * length, tip[1] - dy * length
-    nx, ny = -dy, dx
-    draw.polygon(
-        [
-            tip,
-            (base_x + nx * half_width, base_y + ny * half_width),
-            (base_x - nx * half_width, base_y - ny * half_width),
-        ],
-        fill=colour,
-    )
+    # second line: thick coral marker block with a slight tilt and ink lettering
+    t2_face = font("cn", 134, "Black")
+    t2_w, t2_h = ink_size("增强", t2_face)
+    block_w = t2_w / SCALE + 40
+    block_h = t2_h / SCALE + 20
+    bw, bh = sc(block_w), sc(block_h)
+    pad = sc(14)
+    block = Image.new("RGBA", (bw + pad * 2, bh + pad * 2), (0, 0, 0, 0))
+    bd = ImageDraw.Draw(block)
+    # ink offset plate then coral plate
+    bd.rounded_rectangle((pad + sc(4), pad + sc(6), pad + bw + sc(4), pad + bh + sc(6)), radius=sc(22), fill=ink + (255,))
+    bd.rounded_rectangle((pad, pad, pad + bw, pad + bh), radius=sc(22), fill=coral + (255,))
+    # tiny cream corner notch detail
+    bd.arc((pad + sc(10), pad + sc(10), pad + sc(30), pad + sc(30)), 180, 270, fill=(255, 243, 219, 200), width=sc(1.5))
+    draw_ink(bd, (pad + bw / 2) / SCALE, (pad + bh / 2) / SCALE - t2_h / SCALE / 2, "增强", t2_face, ink + (255,), align="center")
+    block_center = (28.0 + block_w / 2, b1[3] - 8 + block_h / 2)
+    # subtle shadow under the plate
+    rot_for_probe = block.rotate(-1.6, resample=Image.Resampling.BICUBIC, expand=True)
+    probe = Image.new("L", img.size, 0)
+    probe.paste(rot_for_probe.getchannel("A"), (sc(block_center[0]) - rot_for_probe.width // 2 + sc(4), sc(block_center[1]) - rot_for_probe.height // 2 + sc(7)))
+    add_mask_layer(img, probe.filter(ImageFilter.GaussianBlur(sc(1.8))), (19, 58, 52), 0.25)
+    add_rotated(img, block, block_center, -1.6)
 
+    # little ink star to the right of line 1
+    star_layer = Image.new("RGBA", (SIZE, SIZE), (0, 0, 0, 0))
+    sd = ImageDraw.Draw(star_layer)
+    _star4(sd, 465, 112, 16, 4.5, coral + (255,), rotation=-90)
+    _star4(sd, 438, 75, 6, 1.8, ink + (255,), rotation=-90)
+    img.alpha_composite(star_layer)
 
-def icon_restart(draw, cx, cy, s, colour, w) -> None:
-    """Two left-pointing wedges."""
-    for offset in (0.10, -0.62):
-        draw.polygon(
-            [
-                (cx + (offset + 0.52) * s, cy - 0.78 * s),
-                (cx + (offset + 0.52) * s, cy + 0.78 * s),
-                (cx + (offset - 0.30) * s, cy),
-            ],
-            fill=colour,
-        )
+    # --- tagline with a pale highlighter sweep ------------------------------
+    tag_y = 300.0
+    tag_face = font("cn", 37, "Black")
+    tag_text = "开黑，不用再翻服。"
+    hl = Image.new("RGBA", (SIZE, SIZE), (0, 0, 0, 0))
+    hd = ImageDraw.Draw(hl)
+    probe_d = ImageDraw.Draw(Image.new("L", (1, 1)))
+    prefix_w = probe_d.textlength("开黑，", font=tag_face)
+    core_w = probe_d.textlength("不用再翻服", font=tag_face)
+    tag_x = 30.0
+    hl_x0 = sc(tag_x) + prefix_w - sc(3)
+    hl_x1 = hl_x0 + core_w + sc(6)
+    hd.rounded_rectangle((hl_x0, sc(tag_y + 5), hl_x1, sc(tag_y + 41)), radius=sc(7), fill=gold + (230,))
+    # little underline flourish after the phrase
+    hd.arc(ellipse_bbox(386, tag_y + 22, 17, 12), 280, 70, fill=coral + (230,), width=sc(2.5))
+    hd.polygon([scb(396, tag_y + 11), scb(393, tag_y + 2), scb(401, tag_y + 7)], fill=coral + (230,))
+    img.alpha_composite(hl)
+    draw_ink(ImageDraw.Draw(img), tag_x, tag_y, tag_text, tag_face, ink + (255,))
 
+    # --- footer: dark green ticket with four icon features -------------------
+    fx0, fy0, fx1, fy1 = 22.0, 368.0, 490.0, 490.0
+    foot = Image.new("RGBA", (SIZE, SIZE), (0, 0, 0, 0))
+    fd = ImageDraw.Draw(foot)
+    fd.rounded_rectangle((sc(fx0 + 4), sc(fy0 + 5), sc(fx1 + 4), sc(fy1 + 5)), radius=sc(24), fill=(19, 58, 52, 45))
+    fd.rounded_rectangle((sc(fx0), sc(fy0), sc(fx1), sc(fy1)), radius=sc(24), fill=ink + (255,))
+    fd.rounded_rectangle((sc(fx0 + 6), sc(fy0 + 6), sc(fx1 - 6), sc(fy1 - 6)), radius=sc(19),
+                         outline=(255, 244, 220, 34), width=sc(1.0))
+    # little gold corner accent / ticket perforations
+    for i in range(3):
+        fd.ellipse(ellipse_bbox(36 + i * 9, fy0, 1.7), fill=(237, 222, 196, 255))
+        fd.ellipse(ellipse_bbox(36 + i * 9, fy1, 1.7), fill=(237, 222, 196, 255))
+    img.alpha_composite(foot)
 
-def icon_play(draw, cx, cy, s, colour, w) -> None:
-    box = (cx - s * 0.86, cy - s * 0.72, cx + s * 0.86, cy + s * 0.72)
-    draw.rounded_rectangle(box, radius=s * 0.28, outline=colour, width=w)
-    draw.polygon(
-        [
-            (cx - s * 0.20, cy - s * 0.34),
-            (cx - s * 0.20, cy + s * 0.34),
-            (cx + s * 0.36, cy),
-        ],
-        fill=colour,
-    )
+    columns = [
+        (80.5, "grid", "全服房间池"),
+        (197.5, "filter", "同版本筛选"),
+        (314.5, "ticket", "邀请码进房"),
+        (427.5, "replay", "一键新开一局"),
+    ]
+    labels_layer = Image.new("RGBA", (SIZE, SIZE), (0, 0, 0, 0))
+    ld = ImageDraw.Draw(labels_layer)
+    for i, (cx, kind, label) in enumerate(columns):
+        _b_icon_block(img, cx, 412, kind)
+        ld.text((sc(cx), sc(449)), label, font=font("cn", 16.5, "Bold"), fill=(248, 239, 220, 250), anchor="mm")
+        if i > 0:
+            sx = 22 + (468 / 4) * i
+            ld.line((sc(sx), sc(390), sc(sx), sc(469)), fill=(248, 239, 220, 40), width=sc(1.0))
+    img.alpha_composite(labels_layer)
 
+    # (editorial side caption was removed after the first layout pass; keep the margin calm)
 
-def icon_grid(draw, cx, cy, s, colour, w) -> None:
-    cell, gap = s * 0.36, s * 0.10
-    for dx in (-cell - gap, gap):
-        for dy in (-cell - gap, gap):
-            draw.rounded_rectangle(
-                (cx + dx, cy + dy, cx + dx + cell, cy + dy + cell),
-                radius=s * 0.07,
-                outline=colour,
-                width=w,
-            )
-
-
-def icon_funnel(draw, cx, cy, s, colour, w) -> None:
-    draw.polygon(
-        [
-            (cx - 0.66 * s, cy - 0.56 * s), (cx + 0.66 * s, cy - 0.56 * s),
-            (cx + 0.12 * s, cy + 0.02 * s), (cx + 0.12 * s, cy + 0.60 * s),
-            (cx - 0.12 * s, cy + 0.42 * s), (cx - 0.12 * s, cy + 0.02 * s),
-        ],
-        fill=colour,
-    )
-
-
-def icon_phone(draw, cx, cy, s, colour, w) -> None:
-    draw.rounded_rectangle(
-        (cx - 0.44 * s, cy - 0.88 * s, cx + 0.44 * s, cy + 0.88 * s),
-        radius=s * 0.22,
-        outline=colour,
-        width=w,
-    )
-    draw.line([(cx - 0.16 * s, cy + 0.58 * s), (cx + 0.16 * s, cy + 0.58 * s)], fill=colour, width=w)
-
-
-ICONS = {
-    "grid": icon_grid,
-    "funnel": icon_funnel,
-    "phone": icon_phone,
-    "bolt": icon_bolt,
-    "restart": icon_restart,
-    "play": icon_play,
-}
-
-
-# --- build ------------------------------------------------------------------
-
-
-def build() -> Image.Image:
-    image = vertical_gradient(SIZE, SIZE, BG_TOP, BG_BOTTOM, gamma=0.92)
-
-    # warm halo behind the title + a colder one low down, so the flat gradient reads as depth
-    paint(image, radial_mask(SIZE, SIZE * 0.50, px(96), px(250), px(150), px(90)), (150, 74, 24), 0.42)
-    paint(image, radial_mask(SIZE, SIZE * 0.50, SIZE * 1.02, px(330), px(200), px(110)), (96, 20, 16), 0.30)
-
-    # hairline grid, deliberately faint
-    grid = Image.new("RGBA", (SIZE, SIZE), (0, 0, 0, 0))
-    grid_draw = ImageDraw.Draw(grid)
-    step = px(32)
-    for x in range(step, SIZE, step):
-        grid_draw.line([(x, 0), (x, SIZE)], fill=(255, 198, 132, 9), width=max(1, SCALE // 2))
-    for y in range(step, SIZE, step):
-        grid_draw.line([(0, y), (SIZE, y)], fill=(255, 198, 132, 9), width=max(1, SCALE // 2))
-    image = Image.alpha_composite(image.convert("RGBA"), grid).convert("RGB")
-
-    # two soft diagonal light streaks: enough sheen to stop the gradient reading as flat
-    streaks = Image.new("RGBA", (SIZE, SIZE), (0, 0, 0, 0))
-    streak_draw = ImageDraw.Draw(streaks)
-    for start_x, band, lean, alpha in ((-SIZE * 0.30, SIZE * 0.20, SIZE * 0.42, 13),
-                                       (SIZE * 0.52, SIZE * 0.10, SIZE * 0.42, 9)):
-        streak_draw.polygon(
-            [(start_x, 0), (start_x + band, 0), (start_x + band - lean, SIZE), (start_x - lean, SIZE)],
-            fill=(255, 214, 158, alpha),
-        )
-    streaks = streaks.filter(ImageFilter.GaussianBlur(px(26)))
-    image = Image.alpha_composite(image.convert("RGBA"), streaks).convert("RGB")
-
-    # vignette
-    vignette = Image.new("L", (SIZE, SIZE), 0)
-    ImageDraw.Draw(vignette).ellipse(
-        (-SIZE * 0.22, -SIZE * 0.22, SIZE * 1.22, SIZE * 1.22), fill=255
-    )
-    vignette = vignette.filter(ImageFilter.GaussianBlur(px(46)))
-    paint(image, vignette.point(lambda v: 255 - v), (0, 0, 0), 0.78)
-
-    draw = ImageDraw.Draw(image)
-
-    # frame + corner brackets
-    inset = px(14)
-    draw.rounded_rectangle(
-        (inset, inset, SIZE - inset, SIZE - inset), radius=px(24), outline=(96, 68, 30), width=max(1, px(1.5))
-    )
-    arm, thick = px(38), px(3)
-    for cx, cy, sx, sy in (
-        (inset + px(6), inset + px(6), 1, 1),
-        (SIZE - inset - px(6), inset + px(6), -1, 1),
-        (inset + px(6), SIZE - inset - px(6), 1, -1),
-        (SIZE - inset - px(6), SIZE - inset - px(6), -1, -1),
-    ):
-        draw.line([(cx, cy), (cx + arm * sx, cy)], fill=GOLD, width=thick)
-        draw.line([(cx, cy), (cx, cy + arm * sy)], fill=GOLD, width=thick)
-
-    # eyebrow pill
-    eyebrow_face = font("latin_bold", px(PILL_TEXT))
-    pill_text_w = sum(draw.textlength(c, font=eyebrow_face) for c in EYEBROW) + px(1.6) * (len(EYEBROW) - 1)
-    pill_w = pill_text_w + px(38)
-    pill_x0 = (SIZE - pill_w) / 2
-    draw.rounded_rectangle(
-        (pill_x0, px(PILL_TOP), pill_x0 + pill_w, px(PILL_TOP + PILL_HEIGHT)),
-        radius=px(PILL_HEIGHT / 2),
-        fill=(23, 15, 13),
-        outline=GOLD_DIM,
-        width=max(1, px(1.4)),
-    )
-    draw_spaced(draw, px(PILL_TOP + PILL_HEIGHT / 2), EYEBROW, eyebrow_face, (224, 184, 122), px(1.6))
-
-    # title: glow -> dark stroke -> gold gradient fill
-    title_face = font("cjk_bold", px(TITLE_SIZE))
-    title_xy = (SIZE / 2, px(TITLE_CY))
-    title_mask = text_mask(SIZE, title_xy, TITLE, title_face, "mm")
-    paint(image, title_mask.filter(ImageFilter.GaussianBlur(px(13))), (255, 146, 44), 0.62)
-    paint(image, title_mask.filter(ImageFilter.GaussianBlur(px(5))), (255, 190, 110), 0.28)
-    draw.text(
-        title_xy, TITLE, font=title_face, fill=(18, 9, 7), anchor="mm",
-        stroke_width=max(1, px(3)), stroke_fill=(20, 11, 8),
-    )
-    image.paste(
-        vertical_gradient_in(SIZE, px(TITLE_CY - 34), px(TITLE_CY + 34), GOLD_LIGHT, GOLD_DEEP),
-        (0, 0),
-        title_mask,
-    )
-
-    # subtitle
-    draw.text(
-        (SIZE / 2, px(SUBTITLE_CY)), SUBTITLE, font=font("cjk", px(SUBTITLE_SIZE)),
-        fill=(206, 186, 154), anchor="mm",
-    )
-
-    # divider with a diamond
-    line_w = max(1, px(1.6))
-    draw.line([(px(112), px(DIVIDER_Y)), (px(238), px(DIVIDER_Y))], fill=GOLD_DIM, width=line_w)
-    draw.line([(px(274), px(DIVIDER_Y)), (px(400), px(DIVIDER_Y))], fill=GOLD_DIM, width=line_w)
-    half = px(7)
-    draw.polygon(
-        [(px(256), px(DIVIDER_Y) - half), (px(256) + half, px(DIVIDER_Y)),
-         (px(256), px(DIVIDER_Y) + half), (px(256) - half, px(DIVIDER_Y))],
-        fill=GOLD,
-    )
-    for x in (px(96), px(416)):
-        draw.ellipse((x - px(2.5), px(DIVIDER_Y) - px(2.5), x + px(2.5), px(DIVIDER_Y) + px(2.5)), fill=GOLD_DIM)
-
-    # feature cards
-    accent_face = font("cjk_bold", px(CARD_TEXT_SIZE))
-    body_face = font("cjk", px(CARD_TEXT_SIZE))
-    for index, (icon, accent, body) in enumerate(FEATURES):
-        top = px(CARD_TOP + index * (CARD_HEIGHT + CARD_GAP))
-        bottom = top + px(CARD_HEIGHT)
-        left, right = px(CARD_X0), px(CARD_X1)
-        radius = px(10)
-
-        card = vertical_gradient(int(right - left), int(bottom - top), CARD_FILL_TOP, CARD_FILL_BOTTOM)
-        card_mask = Image.new("L", card.size, 0)
-        ImageDraw.Draw(card_mask).rounded_rectangle(
-            (0, 0, card.width - 1, card.height - 1), radius=radius, fill=255
-        )
-        image.paste(card, (int(left), int(top)), card_mask)
-        draw.rounded_rectangle(
-            (left, top, right, bottom), radius=radius, outline=CARD_EDGE, width=max(1, px(1.3))
-        )
-
-        # icon chip
-        chip = px(15)
-        cy = (top + bottom) / 2
-        draw.rounded_rectangle(
-            (left + px(12), cy - chip, left + px(12) + chip * 2, cy + chip),
-            radius=px(7), fill=CHIP_BG, outline=(92, 65, 33), width=max(1, px(1.2)),
-        )
-        ICONS[icon](draw, left + px(12) + chip, cy, px(8.2), GOLD, max(1, px(2.4)))
-
-        x = left + px(CARD_TEXT_X)
-        draw.text((x, cy), accent, font=accent_face, fill=GOLD, anchor="lm")
-        x += draw.textlength(accent, font=accent_face)
-        draw.text((x, cy), body, font=body_face, fill=CREAM, anchor="lm")
-
-    # footer
-    draw.text(
-        (SIZE / 2, px(FOOTER_CY)), FOOTER, font=font("cjk", px(FOOTER_SIZE)),
-        fill=MUTED, anchor="mm",
-    )
-
-    return image.resize((PREVIEW, PREVIEW), Image.LANCZOS)
+    return img.convert("RGB").resize((PREVIEW, PREVIEW), Image.Resampling.LANCZOS)
 
 
 def main() -> int:
     image = build()
-    target = Path(__file__).resolve().parent / "image.png"
-    image.save(target, format="PNG", optimize=True)
-
-    size = target.stat().st_size
-    fonts = ", ".join(f"{k}={v}" for k, v in sorted(_used.items()))
-    print(f"wrote {target} ({image.width}x{image.height}, {size} bytes)")
-    print(f"fonts: {fonts}")
-    if size >= 1024 * 1024:
+    if image.size != (PREVIEW, PREVIEW) or image.mode != "RGB":
+        print(f"ERROR: unexpected output {image.size} {image.mode}.", file=sys.stderr)
+        return 1
+    image.save(TARGET, format="PNG", optimize=True)
+    data = TARGET.read_bytes()
+    print(f"wrote {TARGET} ({image.width}x{image.height}, {len(data)} bytes)")
+    print(f"fonts: {', '.join(sorted(USED_FONTS))}")
+    print(f"sha256: {hashlib.sha256(data).hexdigest()}")
+    if len(data) >= 1024 * 1024:
         print("ERROR: Steam rejects previews of 1 MiB or more.", file=sys.stderr)
         return 1
     return 0

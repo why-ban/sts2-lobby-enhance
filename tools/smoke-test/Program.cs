@@ -4,7 +4,7 @@ using System.Security.Cryptography;
 using HarmonyLib;
 
 // 不启动游戏的整体冒烟测试：
-//   1. 加载 0.113 的游戏程序集与官方 LAN Connect 0.6.4
+//   1. 加载当前安装的游戏程序集（本轮 0.115.0）与官方 LAN Connect 0.6.4（也可传入 0.6.5-alpha.1）
 //   2. 加载 **packaging/content 里那个出货 DLL**（不是源码），反射调用 Entry.RunSilently()
 //      （不走 MegaCrit 的 Log，那个在非 Godot 宿主会直接崩）
 //   3. 校验 applied 的 id 集合与顺序、Harmony 确实挂上了每一项修复的关键接缝
@@ -18,7 +18,9 @@ string gameDir = args.Length > 0
     ? args[0]
     : @"D:\SteamLibrary\steamapps\common\Slay the Spire 2\data_sts2_windows_x86_64";
 
-// 宿主模组默认取 **0.6.4**（manifest 的 min_version）：补丁的 18 项修复 / 25 条接缝是对着它校验的。
+// 宿主模组默认取 **0.6.4**（manifest 的 min_version）：补丁的 20 项修复对着它校验。
+// requiredSeams 声明 29 条；new-protocol-only 的 GetSelectedCreateProtocolId 只在 0.6.4 上存在，
+// 所以 0.6.4 上共要求 30 条接缝、0.6.5-alpha.1 上 29 条（按宿主的成员能力决定，不按版本号）。
 // 覆盖顺序与 tests 一致：命令行 > STS2_LAN_CONNECT_064_DLL > 在工作树里发现 upstream-064 的出货 DLL。
 const string DefaultHostMod064 =
     @"D:\zhuanban\sts2m\work\lobby\upstream-064\src\emptylower-STS2-Game-Lobby-1db4e10\releases\sts2_lan_connect\sts2_lan_connect.dll";
@@ -53,7 +55,9 @@ string[] expectedFixIds =
     "server-pool-create-picker",
     "lobby-entry-direct",
     "room-chat-hint-passthrough",
-    "chat-invite-card"
+    "chat-invite-card",
+    "game-0115-card-preview",
+    "game-0115-safe-abandon"
 ];
 
 // 每一项修复至少要有这一处 Harmony 接缝被真正打上。id 出现在 applied 里只证明 Apply() 没抛异常，
@@ -79,6 +83,7 @@ string[] expectedFixIds =
     ("server-pool-refresh", "LanConnectLobbyOverlay",           "BuildRoomMetaRow"),
     ("server-pool-join",    "LanConnectLobbyOverlay",           "BeginJoinRoomAsync"),
     ("server-pool-create",  "LanConnectLobbyOverlay",           "CreateRoomAsync"),
+    ("server-pool-create",  "LanConnectLobbyOverlay",           "HandleCreateRoomGuardDecision"),
     ("server-pool-create-picker", "LanConnectLobbyOverlay",     "BuildCreateDialog"),
     ("server-pool-create-picker", "LanConnectLobbyOverlay",     "OpenCreateDialogInternal"),
     ("lobby-entry-direct",  "LanConnectServerSelectionStartup", "Show"),
@@ -86,7 +91,9 @@ string[] expectedFixIds =
     ("room-chat-hint-passthrough", "LanConnectRoomChatOverlay", "RefreshFromSource"),
     ("chat-invite-card",   "LanConnectBasicChatPanel",          "BuildMessageContent"),
     ("chat-invite-card",   "LanConnectBasicChatPanel",          "_Ready"),
-    ("chat-invite-card",   "LanConnectRichMessageView",          "OnMetaClicked")
+    ("chat-invite-card",   "LanConnectRichMessageView",          "OnMetaClicked"),
+    ("game-0115-card-preview", "LanConnectItemModelResolver",   "ResolveCard"),
+    ("game-0115-safe-abandon", "LanConnectMultiplayerSaveCompatibility", "AbandonCurrentRunAsync")
 ];
 
 AppDomain.CurrentDomain.AssemblyResolve += (_, eventArgs) =>
@@ -121,6 +128,25 @@ if (!File.Exists(hostDll))
 Assembly host = Assembly.LoadFrom(hostDll);
 Console.WriteLine($"host mod : {host.GetName().Name} {host.GetName().Version}");
 Console.WriteLine();
+
+// 0.6.5 removed LanConnectLobbyOverlay.GetSelectedCreateProtocolId: new-protocol-only then only hides the
+// section through BuildCreateDialog. Decide that repair's seam from the host's members (capability), not from a
+// version: a build that still has the getter must patch both, a build without it must patch BuildCreateDialog.
+bool hostHasLegacySelectedId = host
+    .GetType("Sts2LanConnect.Scripts.LanConnectLobbyOverlay", throwOnError: false)?
+    .GetMethod("GetSelectedCreateProtocolId", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic) is not null;
+
+var newProtocolSeams = requiredSeams
+    .Where(seam => !(string.Equals(seam.FixId, "new-protocol-only", StringComparison.Ordinal)
+                     && string.Equals(seam.MethodName, "GetSelectedCreateProtocolId", StringComparison.Ordinal)))
+    .ToList();
+newProtocolSeams.Add(("new-protocol-only", "LanConnectLobbyOverlay", "BuildCreateDialog"));
+if (hostHasLegacySelectedId)
+{
+    newProtocolSeams.Add(("new-protocol-only", "LanConnectLobbyOverlay", "GetSelectedCreateProtocolId"));
+}
+
+requiredSeams = newProtocolSeams.ToArray();
 
 Assembly patch = Assembly.LoadFrom(patchDll);
 Console.WriteLine($"patch    : {patch.GetName().Name} {patch.GetName().Version}");
@@ -282,7 +308,9 @@ if (applied.Count > expectedFixIds.Length)
     ("server-pool-create-picker", "Pool"),
     ("lobby-entry-direct", "Pool"),
     ("room-chat-hint-passthrough", "Chat"),
-    ("chat-invite-card", "Chat")
+    ("chat-invite-card", "Chat"),
+    ("game-0115-card-preview", "CardPreview"),
+    ("game-0115-safe-abandon", "SafeAbandon")
 ];
 
 // 三张表必须互相自洽：只改 expectedFixIds 而不补分组/接缝时，前两项断言依旧全绿，所以在这里直接红。
@@ -355,7 +383,7 @@ if (skipped.Count > 0)
 {
     Console.WriteLine();
     Console.WriteLine("FAIL: " + skipped.Count + " repair(s) did not apply on this build: " + string.Join(", ", skipped));
-    Console.WriteLine("  The shipped patch is supposed to install every fix on 0.113.");
+    Console.WriteLine("  The shipped patch is supposed to install every fix on the running host/game build.");
     return 2;
 }
 

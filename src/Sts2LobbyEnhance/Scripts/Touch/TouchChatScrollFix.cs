@@ -75,10 +75,24 @@ internal sealed class TouchChatScrollFix : ICompatFix
     private const string PressDownMetaName = "lobby_enhance_reference_down";
 
     /// <summary>
-    /// Only a fallback for a lost release: with the "still down" mark gone, a stamp older than this cannot belong to the
-    /// current gesture and must not block the row forever. It is never used while the mark is present
+    /// A press that arrives while an unfinished gesture is still marked cancels that gesture when it is another finger
+    /// and the old stamp is no older than this. A gesture older than this is treated as stale (its release was lost) and
+    /// the new press starts a fresh one. It is not a per-tap fallback: a real 400 ms+ hold is rejected by AllowsTap at
+    /// release, however long it lasts.
     /// </summary>
     private const long PressStaleMilliseconds = 5000;
+
+    /// <summary>Where the finger that produced the stamp went down, so a drag can be told from a tap.</summary>
+    private const string PressOriginMetaName = "lobby_enhance_reference_press_origin";
+
+    /// <summary>Set once the finger has travelled further than upstream's own 16 px tap threshold.</summary>
+    private const string PressMovedMetaName = "lobby_enhance_reference_moved";
+
+    /// <summary>The finger that owns the current gesture. A second finger cancels it instead of replacing its stamp.</summary>
+    private const string PressIndexMetaName = "lobby_enhance_reference_press_index";
+
+    /// <summary>Upstream's <c>LanConnectReferenceTapGesture.MaxTravelSquared</c> (16 px), duplicated because it is private.</summary>
+    private const float TapTravelSquared = 16f * 16f;
 
     private static Shape? _shape;
 
@@ -185,15 +199,7 @@ internal sealed class TouchChatScrollFix : ICompatFix
 
             // A row is rebuilt from scratch, so a stamp or a "still down" mark left by a gesture whose release never
             // reached this handler (the row was freed mid-gesture) must not outlive it
-            if (view.HasMeta(PressStartedMetaName))
-            {
-                view.RemoveMeta(PressStartedMetaName);
-            }
-
-            if (view.HasMeta(PressDownMetaName))
-            {
-                view.RemoveMeta(PressDownMetaName);
-            }
+            ClearPress(view);
 
             Shape shape = _shape ?? throw new InvalidOperationException(
                 "touch-chat-scroll: the shape was not captured.");
@@ -263,29 +269,70 @@ internal sealed class TouchChatScrollFix : ICompatFix
     {
         try
         {
-            if (!Platform.IsMobile || __instance is not Node view || !GodotObject.IsInstanceValid(view)
-                || input is not InputEventScreenTouch touch)
+            if (!Platform.IsMobile || __instance is not Node view || !GodotObject.IsInstanceValid(view))
             {
                 return;
             }
 
-            if (touch.Pressed)
+            if (input is InputEventScreenTouch touch)
             {
-                view.SetMeta(PressStartedMetaName, (long)Time.GetTicksMsec());
-                view.SetMeta(PressDownMetaName, true);
-            }
-            else
-            {
-                // Removing a meta that is not there logs an engine error, so both removals are guarded
-                if (view.HasMeta(PressStartedMetaName))
+                if (touch.Pressed)
                 {
-                    view.RemoveMeta(PressStartedMetaName);
+                    if (view.HasMeta(PressDownMetaName) && view.HasMeta(PressIndexMetaName))
+                    {
+                        // An unfinished gesture while a new press arrives is either a genuine second finger or the
+                        // leftover of a release that never reached this handler. The same index pressed again can
+                        // only be a new press of a finger whose old release was lost (one touch index is one finger
+                        // while it is down); an old gesture past PressStaleMilliseconds is stale for the same reason.
+                        // In both cases clear the old marks and start fresh below. Only a different finger arriving
+                        // within the stale window keeps the upstream cancel semantics: keep the owner's stamp (so its
+                        // eventual release is gated) and mark it moved so it can never pass the tap rule.
+                        long startedAt = view.HasMeta(PressStartedMetaName)
+                            ? view.GetMeta(PressStartedMetaName).AsInt64()
+                            : 0L;
+                        long elapsed = startedAt > 0L ? (long)Time.GetTicksMsec() - startedAt : long.MaxValue;
+                        int owner = view.GetMeta(PressIndexMetaName).AsInt32();
+                        if (!ANewPressReplacesGesture(owner, touch.Index, elapsed))
+                        {
+                            if (!view.HasMeta(PressMovedMetaName))
+                            {
+                                view.SetMeta(PressMovedMetaName, true);
+                            }
+
+                            return;
+                        }
+                    }
+
+                    // Fresh gesture: drop whatever stale marks were left, then stamp this press.
+                    ClearPress(view);
+                    view.SetMeta(PressStartedMetaName, (long)Time.GetTicksMsec());
+                    view.SetMeta(PressDownMetaName, true);
+                    view.SetMeta(PressIndexMetaName, touch.Index);
+                    view.SetMeta(PressOriginMetaName, touch.Position);
+                }
+                else if (!view.HasMeta(PressIndexMetaName)
+                         || view.GetMeta(PressIndexMetaName).AsInt32() == touch.Index)
+                {
+                    // Only the finger that owns the gesture ends it. A second finger lifting must not clear the first
+                    // finger's stamp (upstream's Release ignores any index other than its own _touchIndex).
+                    ClearPress(view);
                 }
 
-                if (view.HasMeta(PressDownMetaName))
-                {
-                    view.RemoveMeta(PressDownMetaName);
-                }
+                return;
+            }
+
+            // A drag that passes upstream's 16 px tap boundary is no longer a tap. Keep the flag on the view so the
+            // invite card's meta prefix can apply the same rule on the phone, where selection is disabled and the
+            // label therefore emits meta_clicked for a release after a drag too. Only the owning finger's drag counts.
+            if (input is InputEventScreenDrag drag
+                && view.HasMeta(PressDownMetaName)
+                && view.HasMeta(PressIndexMetaName)
+                && view.GetMeta(PressIndexMetaName).AsInt32() == drag.Index
+                && view.HasMeta(PressOriginMetaName)
+                && !view.HasMeta(PressMovedMetaName)
+                && view.GetMeta(PressOriginMetaName).AsVector2().DistanceSquaredTo(drag.Position) > TapTravelSquared)
+            {
+                view.SetMeta(PressMovedMetaName, true);
             }
         }
         catch (Exception exception)
@@ -297,10 +344,11 @@ internal sealed class TouchChatScrollFix : ICompatFix
 
     /// <summary>
     /// A finger that stayed down for 400 ms without travelling is a long press, not a tap, so the preview it would
-    /// otherwise open on release is skipped. Both of upstream's activation paths call this one method - the touch release
-    /// in its own handler and the label's meta click - and the travel rule is already upstream's own (16 px cancels the
-    /// tap), so a drag never gets here in the first place. The "still down" mark decides the normal path; the 5 s bound
-    /// exists only for a lost release. Desktop never reaches this guard
+    /// otherwise open on release is skipped. Both of upstream's activation paths reach here (the touch release in its own
+    /// handler and the label's meta click) and the travel rule is already upstream's own (16 px cancels the tap), so a
+    /// drag never gets here in the first place. While a gesture is marked down (PressStaleMilliseconds is not consulted
+    /// here: a real hold of any length is still a long press) only a release before 400 ms passes. Desktop never reaches
+    /// this guard.
     /// </summary>
     private static bool ReferencePressedPrefix(object? __instance)
     {
@@ -320,16 +368,7 @@ internal sealed class TouchChatScrollFix : ICompatFix
 
             long elapsed = (long)Time.GetTicksMsec() - startedAt;
 
-            // Two judgments, because they answer different questions. The mark is the normal path: the finger is still
-            // down, so a hold of 400 ms or longer must open nothing however long it lasts - 10 s is still a long press.
-            // Without the mark the release event was lost, and only then does the 5 s bound apply: a stamp that old
-            // cannot belong to this gesture, so it must not block the row forever.
-            if (view.HasMeta(PressDownMetaName))
-            {
-                return elapsed < LongPressMilliseconds;
-            }
-
-            return elapsed < LongPressMilliseconds || elapsed > PressStaleMilliseconds;
+            return AllowsTap(elapsed, view.HasMeta(PressMovedMetaName));
         }
         catch (Exception exception)
         {
@@ -337,6 +376,90 @@ internal sealed class TouchChatScrollFix : ICompatFix
             WarnOnce(ref _referenceWarned, "could not tell whether a long press opened a reference: " +
                                            exception.GetType().Name + ": " + exception.Message);
             return true;
+        }
+    }
+
+    /// <summary>
+    /// The one phone tap rule, shared by the reference guard and the invite card: a tap must not have travelled past
+    /// upstream's 16 px boundary and must be released before 400 ms. There is no elapsed-time escape here: a real hold
+    /// of any length, 10 s included, is still a long press and must open nothing. An unfinished gesture is cleared or
+    /// restarted at the next press in ViewInputPostfix (same index, or older than PressStaleMilliseconds), so this rule
+    /// never has to guess about a lost release.
+    /// </summary>
+    internal static bool AllowsTap(long elapsedMilliseconds, bool moved)
+    {
+        return !moved && elapsedMilliseconds < LongPressMilliseconds;
+    }
+
+    /// <summary>
+    /// Whether a press that arrives while a gesture is already marked replaces that old gesture (its release must have
+    /// been lost) instead of acting as a second finger that cancels it. Same touch index: a finger's index is only used
+    /// by one active touch, so the new press belongs to a new gesture. Different index: only an old gesture past
+    /// <see cref="PressStaleMilliseconds"/> is stale; within that window it is treated as a genuine second finger, as
+    /// upstream's LanConnectReferenceTapGesture.Press does.
+    /// </summary>
+    internal static bool ANewPressReplacesGesture(int ownerIndex, int pressedIndex, long elapsedMilliseconds) =>
+        ownerIndex == pressedIndex || elapsedMilliseconds > PressStaleMilliseconds;
+
+    /// <summary>
+    /// True on a phone when the current press is no longer a tap (dragged or held). The label has selection disabled
+    /// there, so RichTextLabel emits meta_clicked on a release after a drag as well; the invite card's meta prefix asks
+    /// this before it handles the capsule or the copy span. No stamp means the press did not come from a touch (a
+    /// mouse or keyboard path) and is left to the caller's normal rule. False on desktop.
+    /// </summary>
+    internal static bool IsMobileTapBlocked(Node view)
+    {
+        try
+        {
+            if (!Platform.IsMobile || view == null || !GodotObject.IsInstanceValid(view)
+                || !view.HasMeta(PressStartedMetaName))
+            {
+                return false;
+            }
+
+            long startedAt = view.GetMeta(PressStartedMetaName).AsInt64();
+            if (startedAt <= 0L)
+            {
+                return false;
+            }
+
+            long elapsed = (long)Time.GetTicksMsec() - startedAt;
+            return !AllowsTap(elapsed, view.HasMeta(PressMovedMetaName));
+        }
+        catch (Exception exception)
+        {
+            WarnOnce(ref _referenceWarned, "could not tell whether a tap still counted: " +
+                                           exception.GetType().Name + ": " + exception.Message);
+            return false;
+        }
+    }
+
+    /// <summary>Clears every mark of the gesture. Removing a meta that is not there logs an engine error, so each is guarded.</summary>
+    private static void ClearPress(Node view)
+    {
+        if (view.HasMeta(PressStartedMetaName))
+        {
+            view.RemoveMeta(PressStartedMetaName);
+        }
+
+        if (view.HasMeta(PressDownMetaName))
+        {
+            view.RemoveMeta(PressDownMetaName);
+        }
+
+        if (view.HasMeta(PressIndexMetaName))
+        {
+            view.RemoveMeta(PressIndexMetaName);
+        }
+
+        if (view.HasMeta(PressOriginMetaName))
+        {
+            view.RemoveMeta(PressOriginMetaName);
+        }
+
+        if (view.HasMeta(PressMovedMetaName))
+        {
+            view.RemoveMeta(PressMovedMetaName);
         }
     }
 

@@ -66,11 +66,12 @@ internal static class PoolRoomClient
         CancellationToken cancellationToken)
     {
         var fetch = new PoolServerFetch(server);
-        Stopwatch stopwatch = Stopwatch.StartNew();
         IDisposable? client = null;
         try
         {
             client = CreateClient(anchors, server.BaseUrl);
+            // Only the request is a latency measurement: building the client is local setup, not a round trip.
+            Stopwatch stopwatch = Stopwatch.StartNew();
             List<object> rooms = await GetRoomsCoreAsync(anchors, client, timeoutMs, cancellationToken).ConfigureAwait(true);
             stopwatch.Stop();
             fetch.Rooms.AddRange(rooms);
@@ -110,13 +111,18 @@ internal static class PoolRoomClient
 
     /// <summary>
     /// LobbyApiClient(baseUrl, readToken, createToken, httpMessageHandler, diagnosticSink, disposeHttpMessageHandler).
-    /// The read/create tokens are the single pair the config holds for the current server; a server that wants a
-    /// different token answers 401 and is treated like any other dead node.
+    /// The config's read/create tokens belong to the server the game is pointed at, and only that server gets them:
+    /// every other server's request is sent without a token. Sending them everywhere would hand the player's
+    /// credential to arbitrary third-party servers in the pool (the host mod's SendAsync adds the create token to
+    /// GET /rooms too unless the client was built without it).
     /// </summary>
     internal static IDisposable CreateClient(PoolAnchors anchors, string baseUrl)
     {
-        string readToken = anchors.ConfigReadToken?.GetValue(null) as string ?? string.Empty;
-        string createToken = anchors.ConfigCreateToken?.GetValue(null) as string ?? string.Empty;
+        (string readToken, string createToken) = TokensForServer(
+            baseUrl,
+            PoolServerCatalog.CurrentBaseUrl(anchors),
+            anchors.ConfigReadToken?.GetValue(null) as string,
+            anchors.ConfigCreateToken?.GetValue(null) as string);
         object? client = anchors.ApiClientCtor.Invoke(new object?[]
         {
             PoolAddress.ToBaseUrl(baseUrl),
@@ -129,6 +135,24 @@ internal static class PoolRoomClient
 
         return client as IDisposable
                ?? throw new InvalidOperationException("LobbyApiClient is no longer disposable.");
+    }
+
+    /// <summary>
+    /// The credential pair a request to <paramref name="baseUrl"/> may carry. Only the server the config currently
+    /// points at gets the configured read/create tokens; every other authority gets empty strings.
+    /// </summary>
+    internal static (string ReadToken, string CreateToken) TokensForServer(
+        string baseUrl,
+        string? currentBaseUrl,
+        string? readToken,
+        string? createToken)
+    {
+        bool current = PoolAddress.TryNormalize(baseUrl) is { } normalizedBase
+                       && PoolAddress.TryNormalize(currentBaseUrl) is { } normalizedCurrent
+                       && string.Equals(normalizedBase, normalizedCurrent, StringComparison.OrdinalIgnoreCase);
+        return current
+            ? (readToken ?? string.Empty, createToken ?? string.Empty)
+            : (string.Empty, string.Empty);
     }
 
     private static async Task<List<object>> GetRoomsCoreAsync(
